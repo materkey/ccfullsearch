@@ -50,10 +50,35 @@ fn is_homebrew_install(exe_path: &Path) -> bool {
     path_str.contains("/Cellar/")
 }
 
+/// How to upgrade this Homebrew install. The formula lives in two taps,
+/// `materkey/apps` and `materkey/ccs`, which makes the short name `ccs`
+/// ambiguous for anyone who has both, so the advice always uses a full name.
+fn homebrew_upgrade_hint(exe_path: &Path) -> String {
+    match installed_tap(exe_path) {
+        Some(tap) => format!("Run `brew upgrade {tap}/{BIN_NAME}` instead."),
+        None => "Run `brew upgrade materkey/apps/ccs` or `brew upgrade materkey/ccs/ccs`, \
+                 whichever tap you installed from."
+            .to_string(),
+    }
+}
+
+/// The tap Homebrew installed this keg from: `source.tap` in
+/// `<keg>/INSTALL_RECEIPT.json`, where the keg is `Cellar/ccs/<version>`.
+fn installed_tap(exe_path: &Path) -> Option<String> {
+    let keg = exe_path.parent()?.parent()?;
+    let receipt = std::fs::read(keg.join("INSTALL_RECEIPT.json")).ok()?;
+    let receipt: serde_json::Value = serde_json::from_slice(&receipt).ok()?;
+    let tap = receipt["source"]["tap"].as_str()?;
+    (!tap.is_empty() && tap != "homebrew/core").then(|| tap.to_string())
+}
+
 /// Guard: refuse to self-update a Homebrew-managed install.
 fn ensure_not_homebrew(exe_path: &Path) -> Result<(), String> {
     if is_homebrew_install(exe_path) {
-        return Err("ccs is managed by Homebrew. Run `brew upgrade ccs` instead.".to_string());
+        return Err(format!(
+            "ccs is managed by Homebrew. {}",
+            homebrew_upgrade_hint(exe_path)
+        ));
     }
     Ok(())
 }
@@ -514,6 +539,89 @@ mod tests {
     #[test]
     fn ensure_not_homebrew_allows_cargo_installs() {
         assert!(ensure_not_homebrew(Path::new("/Users/user/.cargo/bin/ccs")).is_ok());
+    }
+
+    /// A Homebrew keg `Cellar/ccs/0.18.1` in a temp dir, with `receipt` as its
+    /// `INSTALL_RECEIPT.json` (none when `None`). Returns the dir guard and `bin/ccs`.
+    fn keg_with_receipt(receipt: Option<&str>) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let keg = tmp.path().join("Cellar/ccs/0.18.1");
+        std::fs::create_dir_all(keg.join("bin")).unwrap();
+        if let Some(receipt) = receipt {
+            std::fs::write(keg.join("INSTALL_RECEIPT.json"), receipt).unwrap();
+        }
+        (tmp, keg.join("bin/ccs"))
+    }
+
+    fn receipt_with_tap(tap: &str) -> String {
+        format!(
+            r#"{{"homebrew_version":"7.0.19","source":{{"path":"/opt/homebrew/Library/Taps/x/Formula/ccs.rb","tap":{tap},"spec":"stable","versions":{{"stable":"0.18.1","head":null,"version_scheme":0}}}}}}"#
+        )
+    }
+
+    const BOTH_TAPS_HINT: &str = "Run `brew upgrade materkey/apps/ccs` or `brew upgrade materkey/ccs/ccs`, whichever tap you installed from.";
+
+    #[test]
+    fn homebrew_guard_when_receipt_names_apps_tap_then_suggests_apps_formula() {
+        let (_tmp, exe) = keg_with_receipt(Some(&receipt_with_tap(r#""materkey/apps""#)));
+        let err = ensure_not_homebrew(&exe).unwrap_err();
+        assert_eq!(
+            err,
+            "ccs is managed by Homebrew. Run `brew upgrade materkey/apps/ccs` instead."
+        );
+    }
+
+    #[test]
+    fn homebrew_guard_when_receipt_names_ccs_tap_then_suggests_ccs_formula() {
+        let (_tmp, exe) = keg_with_receipt(Some(&receipt_with_tap(r#""materkey/ccs""#)));
+        let err = ensure_not_homebrew(&exe).unwrap_err();
+        assert_eq!(
+            err,
+            "ccs is managed by Homebrew. Run `brew upgrade materkey/ccs/ccs` instead."
+        );
+    }
+
+    #[test]
+    fn upgrade_hint_when_receipt_is_missing_then_names_both_formulas() {
+        let (_tmp, exe) = keg_with_receipt(None);
+        assert_eq!(homebrew_upgrade_hint(&exe), BOTH_TAPS_HINT);
+    }
+
+    #[test]
+    fn upgrade_hint_when_receipt_is_malformed_then_names_both_formulas() {
+        let (_tmp, exe) = keg_with_receipt(Some("{not json"));
+        assert_eq!(homebrew_upgrade_hint(&exe), BOTH_TAPS_HINT);
+    }
+
+    #[test]
+    fn upgrade_hint_when_receipt_has_no_source_then_names_both_formulas() {
+        let (_tmp, exe) = keg_with_receipt(Some(r#"{"homebrew_version":"7.0.19"}"#));
+        assert_eq!(homebrew_upgrade_hint(&exe), BOTH_TAPS_HINT);
+    }
+
+    #[test]
+    fn upgrade_hint_when_receipt_tap_is_null_then_names_both_formulas() {
+        let (_tmp, exe) = keg_with_receipt(Some(&receipt_with_tap("null")));
+        assert_eq!(homebrew_upgrade_hint(&exe), BOTH_TAPS_HINT);
+    }
+
+    #[test]
+    fn upgrade_hint_when_receipt_tap_is_empty_then_names_both_formulas() {
+        let (_tmp, exe) = keg_with_receipt(Some(&receipt_with_tap(r#""""#)));
+        assert_eq!(homebrew_upgrade_hint(&exe), BOTH_TAPS_HINT);
+    }
+
+    #[test]
+    fn upgrade_hint_when_receipt_tap_is_core_then_names_both_formulas() {
+        let (_tmp, exe) = keg_with_receipt(Some(&receipt_with_tap(r#""homebrew/core""#)));
+        assert_eq!(homebrew_upgrade_hint(&exe), BOTH_TAPS_HINT);
+    }
+
+    #[test]
+    fn homebrew_guard_when_tap_is_unknown_then_never_suggests_short_name() {
+        let (_tmp, exe) = keg_with_receipt(None);
+        let err = ensure_not_homebrew(&exe).unwrap_err();
+        assert!(!err.contains("brew upgrade ccs"), "Unexpected error: {err}");
     }
 
     #[test]
