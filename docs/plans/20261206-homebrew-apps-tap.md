@@ -282,11 +282,11 @@ ssh Z270XX 'docker run --rm homebrew/brew:latest bash -lc "brew install materkey
 **Files:**
 - Modify: `src/update.rs`
 
-- [ ] добавить `homebrew_upgrade_hint(exe_path)`, который читает `source.tap` из `INSTALL_RECEIPT.json` кега
-- [ ] подставить совет в сообщение `ensure_not_homebrew`
-- [ ] тесты на известный тап: чек с `materkey/apps` → `brew upgrade materkey/apps/ccs`; чек с `materkey/ccs` → `brew upgrade materkey/ccs/ccs` (временный каталог `Cellar/ccs/0.18.1/bin/ccs`)
-- [ ] тесты на неизвестный тап: нет чека, битый JSON, `source.tap` равен `null` или `homebrew/core` → совет называет обе полные команды и не содержит короткого `brew upgrade ccs`; существующий `ensure_not_homebrew_rejects_cellar_installs` остаётся зелёным
-- [ ] `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test` — must pass before next task
+- [x] добавить `homebrew_upgrade_hint(exe_path)`, который читает `source.tap` из `INSTALL_RECEIPT.json` кега
+- [x] подставить совет в сообщение `ensure_not_homebrew`
+- [x] тесты на известный тап: чек с `materkey/apps` → `brew upgrade materkey/apps/ccs`; чек с `materkey/ccs` → `brew upgrade materkey/ccs/ccs` (временный каталог `Cellar/ccs/0.18.1/bin/ccs`)
+- [x] тесты на неизвестный тап: нет чека, битый JSON, `source.tap` равен `null` или `homebrew/core` → совет называет обе полные команды и не содержит короткого `brew upgrade ccs`; существующий `ensure_not_homebrew_rejects_cellar_installs` остаётся зелёным
+- [x] `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test` — must pass before next task
 
 ### Task 2: релиз публикует формулу в `materkey/homebrew-apps` и копию в `materkey/homebrew-ccs`
 
@@ -296,19 +296,19 @@ ssh Z270XX 'docker run --rm homebrew/brew:latest bash -lc "brew install materkey
 - Modify: `.github/workflows/release.yml` (только через `dist generate`)
 - Modify: `.claude/skills/release-ccs/SKILL.md`
 
-- [ ] создать переиспользуемый workflow `publish-homebrew-ccs.yml` по наброску из Technical Details
-- [ ] в `dist-workspace.toml`: `tap = "materkey/homebrew-apps"`, добавить `./publish-homebrew-ccs` в `publish-jobs`
-- [ ] скачать `dist` 0.34.0 в scratch-каталог, запустить `dist generate`, проверить, что diff `release.yml` — только `repository: "materkey/homebrew-apps"` в `publish-homebrew-formula`, новая задача `custom-publish-homebrew-ccs` и её связь с `announce`
-- [ ] в скилле `release-ccs`, шаг 7: если `host` прошёл и `gh release view v{version}` показывает релиз не-черновик, crates.io публиковать, какие бы задачи публикации ни упали; в отчёте назвать каждую упавшую задачу и команду `gh run rerun <run-id> --failed --repo materkey/ccfullsearch`; проверять версию `Formula/ccs.rb` в обоих тапах; в отчёте и в «Important notes» назвать оба тапа (`publish-homebrew-formula` → `homebrew-apps`, `custom-publish-homebrew-ccs` → `homebrew-ccs`) и полные команды `brew upgrade`
-- [ ] в скилле `release-ccs`, около строки 106: `gh run rerun <run-id> --repo materkey/ccfullsearch` заменить на `gh run rerun <run-id> --failed --repo materkey/ccfullsearch` и написать почему: полный перезапуск повторяет `host`, его `gh release create` падает на уже созданном релизе, и задачи публикации снова пропускаются
-- [ ] проверка конфигурации: `actionlint .github/workflows/publish-homebrew-ccs.yml` без замечаний; `actionlint .github/workflows/release.yml` выдаёт те же 6 замечаний ShellCheck, что до правки (номера строк могут сдвинуться), и ни одного нового; `dist plan` проходит без жалоб на устаревший `release.yml`
-- [ ] проверка скрипта задачи-копии локально, без сети и без настоящего тапа, в scratch-каталоге `<s>`:
+- [x] создать переиспользуемый workflow `publish-homebrew-ccs.yml` по наброску из Technical Details
+- [x] в `dist-workspace.toml`: `tap = "materkey/homebrew-apps"`, добавить `./publish-homebrew-ccs` в `publish-jobs`
+- [x] скачать `dist` 0.34.0 в scratch-каталог, запустить `dist generate`, проверить, что diff `release.yml` — только `repository: "materkey/homebrew-apps"` в `publish-homebrew-formula`, новая задача `custom-publish-homebrew-ccs` и её связь с `announce`
+- [x] в скилле `release-ccs`, шаг 7: если `host` прошёл и `gh release view v{version}` показывает релиз не-черновик, crates.io публиковать, какие бы задачи публикации ни упали; в отчёте назвать каждую упавшую задачу и команду `gh run rerun <run-id> --failed --repo materkey/ccfullsearch`; проверять версию `Formula/ccs.rb` в обоих тапах; в отчёте и в «Important notes» назвать оба тапа (`publish-homebrew-formula` → `homebrew-apps`, `custom-publish-homebrew-ccs` → `homebrew-ccs`) и полные команды `brew upgrade`
+- [x] в скилле `release-ccs`, около строки 106: `gh run rerun <run-id> --repo materkey/ccfullsearch` заменить на `gh run rerun <run-id> --failed --repo materkey/ccfullsearch` и написать почему: полный перезапуск повторяет `host`, его `gh release create` падает на уже созданном релизе, и задачи публикации снова пропускаются
+- [x] проверка конфигурации: `actionlint .github/workflows/publish-homebrew-ccs.yml` без замечаний; `actionlint .github/workflows/release.yml` выдаёт те же 6 замечаний ShellCheck, что до правки (номера строк могут сдвинуться), и ни одного нового; `dist plan` проходит без жалоб на устаревший `release.yml` ⚠️ `dist generate` 0.34.0 пишет `uses: $/.github/workflows/publish-homebrew-ccs.yml` (синтаксис self-repository от GitHub), actionlint 1.7.12 его не знает и даёт одно новое замечание `[workflow-call]`; оставлено как есть, `release.yml` руками не правится
+- [x] проверка скрипта задачи-копии локально, без сети и без настоящего тапа, в scratch-каталоге `<s>`:
   - вынуть блок `run:` шага `Commit formula` из yml байт в байт: `ruby -ryaml -e 'print YAML.load_file(ARGV[0])["jobs"]["publish-homebrew-ccs"]["steps"].find { |s| s["name"] == "Commit formula" }["run"]' .github/workflows/publish-homebrew-ccs.yml > <s>/publish.sh` (`yq` на Маке нет);
   - `git init --bare <s>/tap.git`, засеять его коммитом с `Formula/ccs.rb` 0.18.1; рабочий клон `<s>/tap` с `origin` на `<s>/tap.git`, не на GitHub;
   - `export RUNNER_TEMP=<s>`, формулу релиза класть в `<s>/dist-artifacts/ccs.rb` (`ccs.rb` из v0.18.1 через `gh release download`, с подменённой строкой `version`);
   - первой в `PATH` положить заглушку `brew`, которая пишет вызов в лог и выходит с 0: настоящие `brew update` и `brew style` на Маке не запускаются;
   - запускать `bash <s>/publish.sh` из `<s>/tap`. Ожидаемо: новая версия → выход 0 и новый коммит `ccs X.Y.Z` в `tap.git`; та же версия → выход 0, коммита нет, `brew` не вызывался; более старая → выход 0, тап не изменился; нет `ccs.rb` → выход 1; `ccs.rb` без строки `version` → выход 1
-- [ ] `cargo test` по-прежнему зелёный — must pass before next task
+- [x] `cargo test` по-прежнему зелёный — must pass before next task
 
 ### Task 3: документация процесса называет оба тапа
 
@@ -317,10 +317,10 @@ ssh Z270XX 'docker run --rm homebrew/brew:latest bash -lc "brew install materkey
 - Modify: `CONTRIBUTING.md`
 - Modify: `CLAUDE.md`
 
-- [ ] `docs/use-cases.md:240`: `ccs update` на установке из Homebrew называет полную команду `brew upgrade <tap>/ccs`
-- [ ] `CONTRIBUTING.md:66` и раздел Release в `CLAUDE.md`: релиз публикует формулу в `materkey/homebrew-apps` (задача cargo-dist) и копию в `materkey/homebrew-ccs` (`publish-homebrew-ccs.yml`)
-- [ ] команду установки в README и в скилле `ccs` здесь не трогать: до первой формулы в `materkey/homebrew-apps` `brew install materkey/apps/ccs` не работает (Task 5)
-- [ ] `cargo test` зелёный — must pass before next task
+- [x] `docs/use-cases.md:240`: `ccs update` на установке из Homebrew называет полную команду `brew upgrade <tap>/ccs`
+- [x] `CONTRIBUTING.md:66` и раздел Release в `CLAUDE.md`: релиз публикует формулу в `materkey/homebrew-apps` (задача cargo-dist) и копию в `materkey/homebrew-ccs` (`publish-homebrew-ccs.yml`)
+- [x] команду установки в README и в скилле `ccs` здесь не трогать: до первой формулы в `materkey/homebrew-apps` `brew install materkey/apps/ccs` не работает (Task 5)
+- [x] `cargo test` зелёный — must pass before next task
 
 ### Task 4: релиз и раздел ccs в `materkey/homebrew-apps`
 
