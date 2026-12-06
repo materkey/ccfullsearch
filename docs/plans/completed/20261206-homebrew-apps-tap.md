@@ -327,10 +327,10 @@ ssh Z270XX 'docker run --rm homebrew/brew:latest bash -lc "brew install materkey
 **Files (репозиторий `~/projects/homebrew-apps`):**
 - Modify: `README.md`
 
-- [ ] до тега спросить тебя одним вопросом: может ли `HOMEBREW_TAP_TOKEN` писать в `materkey/homebrew-apps` (fine-grained PAT, Personal Access Token: добавить репозиторий с `Contents: Read and write`; классическому токену с `repo` ничего не нужно) и можно ли выпускать релиз
-- [ ] выпустить релиз скиллом `release-ccs`: обе задачи публикации зелёные, в обоих тапах `Formula/ccs.rb` новой версии, на странице релиза строка Homebrew — `brew install materkey/apps/ccs`
-- [ ] в `~/projects/homebrew-apps`: `git pull --ff-only`, добавить в `README.md` раздел `## ccs` (`brew install materkey/apps/ccs`, ссылка на репозиторий ccs, обновление `brew upgrade materkey/apps/ccs`, пометка, что `materkey/ccs/ccs` тоже работает)
-- [ ] закоммитить `Add ccs to the README`; пуш в `main` — после твоего подтверждения
+- [x] до тега спросить тебя одним вопросом: может ли `HOMEBREW_TAP_TOKEN` писать в `materkey/homebrew-apps` (fine-grained PAT, Personal Access Token: добавить репозиторий с `Contents: Read and write`; классическому токену с `repo` ничего не нужно) и можно ли выпускать релиз — секрет проверен временным workflow: `git push --dry-run` с ним проходит в оба тапа, а с токеном задания отклоняется; релиз выпущен по твоей просьбе
+- [x] выпустить релиз скиллом `release-ccs`: обе задачи публикации зелёные, в обоих тапах `Formula/ccs.rb` новой версии, на странице релиза строка Homebrew — `brew install materkey/apps/ccs` — v0.19.0
+- [x] в `~/projects/homebrew-apps`: `git pull --ff-only`, добавить в `README.md` раздел `## ccs` (`brew install materkey/apps/ccs`, ссылка на репозиторий ccs, обновление `brew upgrade materkey/apps/ccs`, пометка, что `materkey/ccs/ccs` тоже работает)
+- [x] закоммитить `Add ccs to the README`; пуш в `main` — после твоего подтверждения
 
 ### Task 5: README и скилл ccs показывают `materkey/apps`
 
@@ -338,24 +338,24 @@ ssh Z270XX 'docker run --rm homebrew/brew:latest bash -lc "brew install materkey
 - Modify: `README.md`
 - Modify: `.claude/skills/ccs/SKILL.md`
 
-- [ ] начинать только когда в `materkey/homebrew-apps` лежит `Formula/ccs.rb` новой версии (`gh api -H "Accept: application/vnd.github.raw" repos/materkey/homebrew-apps/contents/Formula/ccs.rb | grep '^  version'`)
-- [ ] `README.md`: в Install показать `brew install materkey/apps/ccs`, ниже одной строкой сказать, что `materkey/ccs/ccs` тоже работает; совет про обновление — полное имя `brew upgrade materkey/apps/ccs` (или `materkey/ccs/ccs` для старых установок)
-- [ ] `.claude/skills/ccs/SKILL.md:14`: та же команда установки, что в README
-- [ ] в отчёте сказать, что страница этой версии на crates.io остаётся со старой командой `materkey/ccs/ccs` (она работает), а новая появится со следующим релизом
-- [ ] `cargo test` зелёный (тесты на текст README/скиллов, если есть, не сломаны); пуш в `main` — после твоего подтверждения
+- [x] начинать только когда в `materkey/homebrew-apps` лежит `Formula/ccs.rb` новой версии (`gh api -H "Accept: application/vnd.github.raw" repos/materkey/homebrew-apps/contents/Formula/ccs.rb | grep '^  version'`)
+- [x] `README.md`: в Install показать `brew install materkey/apps/ccs`, ниже одной строкой сказать, что `materkey/ccs/ccs` тоже работает; совет про обновление — полное имя `brew upgrade materkey/apps/ccs` (или `materkey/ccs/ccs` для старых установок)
+- [x] `.claude/skills/ccs/SKILL.md:14`: та же команда установки, что в README
+- [x] в отчёте сказать, что страница этой версии на crates.io остаётся со старой командой `materkey/ccs/ccs` (она работает), а новая появится со следующим релизом
+- [x] `cargo test` зелёный (тесты на текст README/скиллов, если есть, не сломаны); пуш в `main` — после твоего подтверждения
 
 ### Task 6: Verify acceptance criteria
 
-- [ ] новый контейнер: `brew install materkey/apps/ccs` проходит без `brew trust`, ставится `ripgrep`, `ccs --version` печатает новую версию, в `INSTALL_RECEIPT.json` `source.tap` равен `materkey/apps`, `ccs update` советует `brew upgrade materkey/apps/ccs`
-- [ ] новый контейнер: `brew install materkey/ccs/ccs` ставит новую версию как раньше
-- [ ] старая установка, полное имя: поставить 0.18.1 из `materkey/ccs` (см. Technical Details), подключить `materkey/apps`, `brew upgrade materkey/ccs/ccs` → версия выросла, `source.tap` остался `materkey/ccs`, `ccs update` советует `brew upgrade materkey/ccs/ccs`; здесь же `brew upgrade ccs` падает с «multiple taps» (подтверждает, зачем нужен Task 1)
-- [ ] старая установка, без аргументов: то же, но `brew upgrade` без имени → версия выросла, `source.tap` остался `materkey/ccs`
-- [ ] full suite: `cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test`
+- [x] новый контейнер: `brew install materkey/apps/ccs` проходит без `brew trust`, ставится `ripgrep`, `ccs --version` печатает новую версию, в `INSTALL_RECEIPT.json` `source.tap` равен `materkey/apps`, `ccs update` советует `brew upgrade materkey/apps/ccs` — Homebrew сам печатает «Trusted formula materkey/apps/ccs», подтверждения не нужно; ripgrep 16.0.0
+- [x] новый контейнер: `brew install materkey/ccs/ccs` ставит новую версию как раньше
+- [x] старая установка, полное имя: поставить 0.18.1 из `materkey/ccs` (см. Technical Details), подключить `materkey/apps`, `brew upgrade materkey/ccs/ccs` → версия выросла, `source.tap` остался `materkey/ccs`, `ccs update` советует `brew upgrade materkey/ccs/ccs`; здесь же `brew upgrade ccs` падает с «multiple taps» (подтверждает, зачем нужен Task 1) — сообщение: «Please use the fully-qualified name (e.g. materkey/ccs/ccs)», в списке оба тапа
+- [x] старая установка, без аргументов: то же, но `brew upgrade` без имени → версия выросла, `source.tap` остался `materkey/ccs`
+- [x] full suite: `cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test`
 
 ### Task 7: [Final] Update documentation
 
-- [ ] сверить, что README и скиллы после Task 3 и Task 5 совпадают с тем, что показала приёмка
-- [ ] move this plan to `docs/plans/completed/`
+- [x] сверить, что README и скиллы после Task 3 и Task 5 совпадают с тем, что показала приёмка
+- [x] move this plan to `docs/plans/completed/`
 
 ## Post-Completion
 *Items requiring manual intervention or external systems - no checkboxes, informational only*
