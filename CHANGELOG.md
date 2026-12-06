@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.19.0 - 2026-12-06
+
+### New Features
+- Homebrew installs from the shared tap: `brew install materkey/apps/ccs`. `brew install materkey/ccs/ccs` keeps working and gets the same releases.
+
+### Changed
+- When `ccs update` refuses a Homebrew install, it names the full formula to upgrade (`brew upgrade materkey/apps/ccs` or `materkey/ccs/ccs`): with both taps added, `brew upgrade ccs` is ambiguous.
+- Building from source (`cargo install ccfullsearch`) needs Rust 1.88 or newer.
+
 ## v0.18.1 - 2026-11-07
 
 ### Fixed
