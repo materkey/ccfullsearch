@@ -63,7 +63,7 @@ cargo test
    git push origin v<VERSION>
    ```
 
-   The tag push triggers cargo-dist, which builds release archives, shell installers, checksums, a GitHub Release, and the Homebrew formula in `materkey/homebrew-ccs`.
+   The tag push triggers cargo-dist, which builds release archives, shell installers, checksums, a GitHub Release, and the Homebrew formula in `materkey/homebrew-apps`; the custom publish job `publish-homebrew-ccs.yml` mirrors the same formula to the legacy tap `materkey/homebrew-ccs`.
 
 5. When the Release workflow has finished, publish to crates.io. The workflow's `release: published` trigger does not fire for a release created by cargo-dist, so dispatch it by hand:
 

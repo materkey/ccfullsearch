@@ -237,7 +237,7 @@ CCFS_SEARCH_PATH=/custom/sessions/dir ccs
 ccs update
 ```
 
-Downloads the latest release from GitHub, verifies the SHA-256 checksum, and replaces the binary with rollback on failure. If installed via Homebrew, it tells you to use `brew upgrade ccs` instead.
+Downloads the latest release from GitHub, verifies the SHA-256 checksum, and replaces the binary with rollback on failure. If installed via Homebrew, it tells you to run `brew upgrade` with the full formula name of the tap you installed from, `materkey/apps/ccs` or `materkey/ccs/ccs`, instead.
 
 ---
 
