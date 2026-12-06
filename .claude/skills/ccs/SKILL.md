@@ -11,7 +11,7 @@ Full-text search across Claude Code CLI, Claude Desktop, Codex, and Opencode ses
 
 ## Prerequisites
 
-Binary `ccs` must be in PATH (installed via `cargo install ccfullsearch` or Homebrew `brew install materkey/ccs/ccs`).
+Binary `ccs` must be in PATH (installed via `cargo install ccfullsearch` or Homebrew `brew install materkey/apps/ccs`).
 
 ## Activation Triggers
 

@@ -19,8 +19,10 @@ Use `ccs` when you remember a topic, command, file path, stack trace, or decisio
 ## Install
 
 ```bash
-brew install materkey/ccs/ccs
+brew install materkey/apps/ccs
 ```
+
+Installs from the older tap, `brew install materkey/ccs/ccs`, keep working and get the same releases.
 
 <details>
 <summary>Shell installer, Cargo, cargo-binstall</summary>
@@ -45,7 +47,7 @@ cargo-binstall:
 cargo binstall ccfullsearch
 ```
 
-Update a non-Homebrew install with `ccs update`. For Homebrew installs, use `brew upgrade ccs` instead.
+Update a non-Homebrew install with `ccs update`. For Homebrew installs, use `brew upgrade materkey/apps/ccs` instead (`brew upgrade materkey/ccs/ccs` for an install from the older tap).
 
 </details>
 
