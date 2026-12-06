@@ -9,10 +9,10 @@ cargo-dist-version = "0.34.0"
 ci = "github"
 # The installers to generate for each app
 installers = ["shell", "homebrew"]
-# Homebrew tap repository
-tap = "materkey/homebrew-ccs"
-# Publish Homebrew formula on release
-publish-jobs = ["homebrew"]
+# Homebrew tap repository (the shared tap; the release page's install line comes from here)
+tap = "materkey/homebrew-apps"
+# Publish Homebrew formula on release; publish-homebrew-ccs mirrors it to the legacy tap materkey/homebrew-ccs
+publish-jobs = ["homebrew", "./publish-homebrew-ccs"]
 # Override formula name to match binary name
 formula = "ccs"
 # Target platforms to build apps for (Rust target-triple syntax)

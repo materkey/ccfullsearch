@@ -1,0 +1,63 @@
+# Mirrors the release's Homebrew formula into the legacy tap materkey/homebrew-ccs,
+# so `brew install materkey/ccs/ccs` keeps getting new versions. cargo-dist itself
+# publishes to the main tap set by `tap` in dist-workspace.toml (materkey/homebrew-apps)
+# and calls this workflow as a custom publish job (`publish-jobs` there).
+name: Mirror Homebrew formula to materkey/homebrew-ccs
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+jobs:
+  publish-homebrew-ccs:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: materkey/homebrew-ccs
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          persist-credentials: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: artifacts-build-global
+          path: ${{ runner.temp }}/dist-artifacts
+      - name: Commit formula
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/dist-artifacts/ccs.rb"
+          dst="Formula/ccs.rb"
+          if [ ! -f "$src" ]; then
+            echo "::error::ccs.rb is missing from artifacts-build-global"
+            exit 1
+          fi
+          formula_version() { sed -n 's/^  version "\(.*\)"$/\1/p' "$1"; }
+          version=$(formula_version "$src")
+          [ -n "$version" ] || { echo "::error::cannot read version from $src"; exit 1; }
+          # The same version means the same formula: its sha256 come from this release's
+          # files. So the same or a newer version in the tap leaves before brew update.
+          if [ -f "$dst" ]; then
+            current=$(formula_version "$dst")
+            newest=$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n 1)
+            if [ "$newest" = "$current" ]; then
+              echo "homebrew-ccs already has ccs $current (release $version); skipping"
+              exit 0
+            fi
+          fi
+          # Same formatting as cargo-dist's own publish-homebrew-formula job.
+          export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
+          brew update
+          cp "$src" "$dst"
+          brew style --except-cops FormulaAudit/Homepage,FormulaAudit/Desc,FormulaAuditStrict --fix "$dst" || true
+          git add "$dst"
+          if git diff --cached --quiet; then
+            echo "homebrew-ccs already has this ccs $version formula"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "ccs $version"
+          git push
