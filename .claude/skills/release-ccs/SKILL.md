@@ -91,7 +91,7 @@ Publish a new version of ccfullsearch (`ccs`). Handles version bump, changelog, 
 - Block until it finishes: `gh run watch <run-id> --repo materkey/ccfullsearch --exit-status` (timeout 300s; typical ~1 min)
 - Verify crates.io has the version: `curl -s -H "User-Agent: ccs-release-skill" https://crates.io/api/v1/crates/ccfullsearch | jq -r '.crate.newest_version'` — must equal `{version}`
 - If the workflow failed because `CARGO_REGISTRY_TOKEN` is missing or expired, see the "crates.io token" note below — do NOT fall back to running `cargo publish` locally without checking with the user first (a local publish from a dirty working tree can ship unintended changes).
-- Only after homebrew + crates checks pass, report:
+- Once the Homebrew checks of step 7 and the crates.io check above have run, report, whatever they found:
   ```
   Release v{version} published.
 
@@ -106,7 +106,7 @@ Publish a new version of ccfullsearch (`ccs`). Handles version bump, changelog, 
   Homebrew: `brew upgrade materkey/apps/ccs` (installs from the legacy tap: `brew upgrade materkey/ccs/ccs`)
   Cargo: `cargo install ccfullsearch --locked`
   ```
-  A failed publish job or a tap behind the release replaces its ✅ line with ❌, the job name and its rerun command.
+  A failed publish job, a tap behind the release or a crates.io version that did not appear replaces its ✅ line with ❌, the job name and its rerun command.
 - If Release workflow fails, report the failing job and which stage — do NOT delete the tag. Rerun only the failed jobs: `gh run rerun <run-id> --failed --repo materkey/ccfullsearch`. A full `gh run rerun` without `--failed` repeats `host`, whose `gh release create` fails on the release it already created, and the publish jobs are skipped again. A rerun uses the workflow files of the tagged commit, so it cannot fix a bug in `publish-homebrew-ccs.yml` itself: fix it on `main`, then publish that release's formula to the tap by hand (`gh release download v{version} -R materkey/ccfullsearch -p ccs.rb`), after the user confirms the push.
 
 ## Important notes
