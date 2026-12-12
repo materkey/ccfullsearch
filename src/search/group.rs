@@ -172,18 +172,13 @@ fn counted_line(json: &serde_json::Value) -> CountedLine {
     }
 }
 
-/// Count messages on an Opencode session by querying the `message` table.
+/// Count messages on an Opencode session through its SQLite database.
 /// Returns `None` when `file_path` isn't an Opencode synthetic path so the
 /// caller can fall through to the JSONL counter.
 fn count_opencode_session_messages(file_path: &str) -> Option<usize> {
-    use crate::session::opencode::{open_db, parse_session_path};
+    use crate::session::opencode::{count_messages, parse_session_path};
     let (db_path, session_id) = parse_session_path(file_path)?;
-    let conn = open_db(&db_path).ok()?;
-    let mut stmt = conn
-        .prepare("SELECT COUNT(*) FROM message WHERE session_id = ?1")
-        .ok()?;
-    let count: i64 = stmt.query_row([session_id], |row| row.get(0)).ok()?;
-    Some(count.max(0) as usize)
+    count_messages(&db_path, &session_id)
 }
 
 #[cfg(test)]
@@ -708,6 +703,13 @@ mod tests {
         let (count, compacted) = count_session_messages("/nonexistent/file.jsonl");
         assert_eq!(count, 0);
         assert!(!compacted);
+    }
+
+    #[test]
+    fn v2_db_count_session_messages_counted_from_session_message() {
+        let (_dir, db) = crate::session::opencode::test_support::build_v2_db_fixture();
+        let synthetic = format!("{}#ses_NEW", db.to_string_lossy());
+        assert_eq!(count_session_messages(&synthetic), (2, false));
     }
 
     #[test]

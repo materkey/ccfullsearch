@@ -714,12 +714,14 @@ fn is_opencode_storage_path(path: &str) -> bool {
 
 /// Search the Opencode SQLite database for the given query.
 ///
-/// Backed by [`opencode::search_parts_streaming`], which runs a single JOIN
-/// against `part`/`message`/`session` and yields one row per matching
+/// Backed by [`opencode::search_parts_streaming`], which runs a single query
+/// over `part`/`message`/`session` (and, in an Opencode 2.x database, over
+/// `session_message`/`session_part` too) and yields one row per matching
 /// `(session_id, message_id)` pair. We cap at `MAX_COUNT_PER_FILE` matches
 /// **across the whole database** (the DB is treated as a single "file" for
 /// dispatch purposes), unlike the ripgrep path which applies the cap per
-/// JSONL file. Rows are streamed in `p.time_created DESC` order. To prevent
+/// JSONL file. Rows are streamed newest first: 1.x rows by part time, 2.x
+/// rows by message time, the last part of a message first. To prevent
 /// a single chatty session from starving every other session out of the
 /// budget, a per-session sub-cap (`OPENCODE_PER_SESSION_CAP`) limits how
 /// many rows any one session can claim — rows beyond that count are

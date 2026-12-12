@@ -124,6 +124,8 @@ Output fields are in the [CLI reference](https://github.com/materkey/ccfullsearc
 | Opencode on Linux/XDG | `~/.local/share/opencode/opencode.db` | `$OPENCODE_DATA/opencode.db` or `$XDG_DATA_HOME/opencode/opencode.db` |
 | Opencode on macOS | `~/Library/Application Support/opencode/opencode.db` | `$OPENCODE_DATA/opencode.db` or `$XDG_DATA_HOME/opencode/opencode.db` |
 
+`ccs` reads Opencode 1.x and 2.x databases. In a 2.x database, sessions that Opencode has not copied to its 2.x tables yet are read from the 1.x tables.
+
 To replace the default roots with one custom directory:
 
 ```bash

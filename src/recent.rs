@@ -1534,6 +1534,32 @@ mod tests {
         assert!(opencode_summary_to_recent(db, &summary).is_none());
     }
 
+    #[test]
+    fn v2_db_with_null_title_collect_opencode_recent_sessions_listed_with_first_user_text() {
+        let (_dir, db) = crate::session::opencode::test_support::build_v2_db_fixture();
+        let sessions = collect_opencode_recent_sessions(&[db.to_string_lossy().into_owned()], 10);
+        let new = sessions
+            .iter()
+            .find(|s| s.session_id == "ses_NEW")
+            .expect("ses_NEW listed");
+        assert_eq!(new.summary, "new question");
+    }
+
+    #[test]
+    fn v2_db_without_session_part_collect_opencode_recent_sessions_untitled_session_still_listed() {
+        let (_dir, db) = crate::session::opencode::test_support::build_v2_db_fixture();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP TABLE session_part")
+            .unwrap();
+        let sessions = collect_opencode_recent_sessions(&[db.to_string_lossy().into_owned()], 10);
+        let new = sessions
+            .iter()
+            .find(|s| s.session_id == "ses_NEW")
+            .expect("ses_NEW listed");
+        assert_eq!(new.summary, "new question");
+    }
+
     const CX_ROOT: &str = "01a00000-0000-7000-8000-000000000001";
     const CX_REVERT: &str = "01a00000-0000-7000-8000-000000000002";
     const CX_FORK: &str = "01a00000-0000-7000-8000-000000000003";

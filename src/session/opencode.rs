@@ -5,7 +5,7 @@
 //! `<opencode_home>/storage/{session,message,part}/...`; ccs no longer reads
 //! that legacy layout.
 //!
-//! Database schema (relevant subset):
+//! 1.x database schema (relevant subset):
 //!
 //! ```sql
 //! CREATE TABLE session (
@@ -23,6 +23,28 @@
 //! );
 //! CREATE TABLE project ( id, worktree, vcs, name, ... );
 //! ```
+//!
+//! Opencode 2.x writes to new tables and keeps the 1.x ones, frozen:
+//!
+//! ```sql
+//! CREATE TABLE session_v2 ( id, project_id, directory, title NULL, time_created, time_updated, ... );
+//! CREATE TABLE session_message (
+//!     id, session_id, type, seq, time_created,
+//!     data TEXT  -- JSON: user {text}, assistant {content:[...]}, other types ccs skips
+//! );
+//! CREATE TABLE session_part (  -- since 2.2.2
+//!     message_id, session_id, ordinal, type, time_created,
+//!     data TEXT  -- JSON part without `type`
+//! );
+//! ```
+//!
+//! On its first start 2.x copies 1.x sessions into the new tables in the
+//! background, one session at a time, and skips the messages it can't
+//! decode. So in a 2.x database ccs lists `session_v2` plus the 1.x sessions
+//! not copied yet, and reads each session's messages from its 2.x rows when
+//! it has user or assistant rows there, else from its 1.x rows. 2.x rows are
+//! reshaped in SQL into the 1.x row shapes, so one loader and one search
+//! filter serve both.
 //!
 //! Synthetic file paths: outside this module, sessions are identified by
 //! `<opencode_home>/opencode.db#<session_id>`. The `#`-fragment encoding lets
@@ -192,12 +214,17 @@ impl OpencodeSession {
     /// exist or the database can't be opened.
     pub fn from_db(db_path: &Path, session_id: &str) -> Option<Self> {
         let conn = open_db(db_path).ok()?;
-        let mut stmt = conn
-            .prepare(
+        let sql = match detect(&conn)? {
+            Schema::V1 => "SELECT id, project_id, title, directory, time_created, time_updated \
+                 FROM session WHERE id = ?1"
+                .to_string(),
+            Schema::V2 { v1_tables, .. } => format!(
                 "SELECT id, project_id, title, directory, time_created, time_updated \
-                 FROM session WHERE id = ?1",
-            )
-            .ok()?;
+                 FROM ({}) WHERE id = ?1",
+                v2_sessions(v1_tables)
+            ),
+        };
+        let mut stmt = conn.prepare(&sql).ok()?;
         let mut rows = stmt.query([session_id]).ok()?;
         let row = rows.next().ok()??;
         Self::from_row(row, db_path).ok()
@@ -290,13 +317,74 @@ pub fn list_sessions_for_recent(db_path: &Path, limit: usize) -> Vec<OpencodeSes
             return Vec::new();
         }
     };
+    let Some(schema) = detect(&conn) else {
+        return Vec::new();
+    };
+    let sql = match schema {
+        Schema::V1 => SQL_LIST_RECENT.to_string(),
+        Schema::V2 { v1_tables, .. } => format!(
+            "SELECT s.id AS id, s.project_id AS project_id, p.name AS project_name, \
+                    p.worktree AS worktree, s.title AS title, s.directory AS directory, \
+                    s.time_updated AS time_updated, {} AS msg_count \
+             FROM ({}) s LEFT JOIN project p ON p.id = s.project_id \
+             WHERE s.directory IS NOT NULL AND s.directory != '' \
+             ORDER BY s.time_updated DESC LIMIT ?1",
+            v2_message_count("s.id", v1_tables),
+            v2_sessions(v1_tables)
+        ),
+    };
     let limit_i64: i64 = limit.try_into().unwrap_or(i64::MAX);
     query_rows(
         &conn,
         "list_sessions_for_recent",
-        SQL_LIST_RECENT,
+        &sql,
         [limit_i64],
         |row| summary_from_row(db_path, row),
+    )
+}
+
+/// Count the user and assistant messages of one session: what
+/// [`load_messages`] yields. `None` when the database can't be read.
+pub fn count_messages(db_path: &Path, session_id: &str) -> Option<usize> {
+    let conn = open_db(db_path).ok()?;
+    let sql = match detect(&conn)? {
+        Schema::V1 => "SELECT COUNT(*) FROM message WHERE session_id = ?1".to_string(),
+        Schema::V2 { v1_tables, .. } => format!("SELECT {}", v2_message_count("?1", v1_tables)),
+    };
+    let count: i64 = conn.query_row(&sql, [session_id], |row| row.get(0)).ok()?;
+    Some(count.max(0) as usize)
+}
+
+/// The sessions of a 2.x database: `session_v2` rows plus, when the 1.x
+/// tables exist, the 1.x sessions the copy has not reached. Columns as the
+/// 1.x `session` table; a NULL 2.x title reads as empty.
+fn v2_sessions(v1_tables: bool) -> String {
+    let mut sql = "SELECT id, project_id, COALESCE(title, '') AS title, directory, \
+                   time_created, time_updated FROM session_v2"
+        .to_string();
+    if v1_tables {
+        sql.push_str(
+            " UNION ALL SELECT id, project_id, title, directory, time_created, time_updated \
+             FROM session WHERE id NOT IN (SELECT id FROM session_v2)",
+        );
+    }
+    sql
+}
+
+/// SQL expression: the message count of the session `session_id_expr` in a
+/// 2.x database, from the tables [`message_tables`] picks for it.
+fn v2_message_count(session_id_expr: &str, v1_tables: bool) -> String {
+    let v2 = format!(
+        "(SELECT COUNT(*) FROM session_message c WHERE c.session_id = {session_id_expr} \
+         AND c.type IN ('user','assistant') AND json_valid(c.data))"
+    );
+    if !v1_tables {
+        return v2;
+    }
+    format!(
+        "CASE WHEN {} THEN {v2} \
+         ELSE (SELECT COUNT(*) FROM message m WHERE m.session_id = {session_id_expr}) END",
+        has_v2_chat(session_id_expr)
     )
 }
 
@@ -370,6 +458,143 @@ const SQL_LIST_RECENT: &str = r#"
     LIMIT  ?1
 "#;
 
+/// Which Opencode tables a database holds.
+///
+/// Opencode 2.x moved sessions to `session_v2` / `session_message` /
+/// `session_part` and keeps the 1.x tables, frozen. `session_part` first
+/// appears in 2.2.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Schema {
+    V1,
+    V2 {
+        /// `session_part` exists.
+        session_part: bool,
+        /// The 1.x tables `session`, `message` and `part` all exist.
+        v1_tables: bool,
+    },
+}
+
+/// Probe which tables the database holds. `None` when the probe fails: the
+/// caller treats the database as unreadable rather than guessing 1.x, whose
+/// tables a 2.x database still has with stale rows.
+fn detect(conn: &Connection) -> Option<Schema> {
+    let names = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' \
+             AND name IN ('session_v2', 'session_part', 'session', 'message', 'part')",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()
+        });
+    let names = match names {
+        Ok(names) => names,
+        Err(e) => {
+            crate::ccs_debug!("opencode schema probe failed: {e}");
+            return None;
+        }
+    };
+    let has = |table: &str| names.iter().any(|n| n == table);
+    if !has("session_v2") {
+        return Some(Schema::V1);
+    }
+    Some(Schema::V2 {
+        session_part: has("session_part"),
+        v1_tables: has("session") && has("message") && has("part"),
+    })
+}
+
+/// SQL condition: the session `session_id_expr` has a chat row in
+/// `session_message`. In a 2.x database such a session reads its 2.x rows,
+/// any other its 1.x rows (the copy skipped it or has not reached it yet).
+fn has_v2_chat(session_id_expr: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM session_message c WHERE c.session_id = {session_id_expr} \
+         AND c.type IN ('user','assistant'))"
+    )
+}
+
+/// Which tables one session's messages are read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MessageTables {
+    V1,
+    V2 { session_part: bool },
+}
+
+fn message_tables(conn: &Connection, schema: Schema, session_id: &str) -> MessageTables {
+    let Schema::V2 {
+        session_part,
+        v1_tables,
+    } = schema
+    else {
+        return MessageTables::V1;
+    };
+    if !v1_tables {
+        return MessageTables::V2 { session_part };
+    }
+    let sql = format!("SELECT {}", has_v2_chat("?1"));
+    match conn.query_row(&sql, [session_id], |row| row.get::<_, bool>(0)) {
+        Ok(false) => MessageTables::V1,
+        Ok(true) => MessageTables::V2 { session_part },
+        Err(e) => {
+            crate::ccs_debug!("opencode message_tables({session_id}) failed: {e}");
+            MessageTables::V2 { session_part }
+        }
+    }
+}
+
+/// Where [`v2_part_rows`] narrows each of its arms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowFilter {
+    All,
+    /// `session_id = ?1`.
+    Session,
+    /// `LOWER(data) LIKE ?1` on the raw column, before any reshaping.
+    Like,
+}
+
+impl RowFilter {
+    fn on(self, alias: &str) -> String {
+        match self {
+            RowFilter::All => String::new(),
+            RowFilter::Session => format!(" AND {alias}.session_id = ?1"),
+            RowFilter::Like => format!(" AND LOWER({alias}.data) LIKE ?1 ESCAPE '\\'"),
+        }
+    }
+}
+
+/// The 2.x message content as 1.x-shaped part rows
+/// `(session_id, message_id, src, pos, data)`: user text (src 0), assistant
+/// `session_part` rows (src 1, when the table exists) and inline assistant
+/// `data.content` items (src 2). `data` is part JSON with a `type`, as 1.x
+/// part rows have it. Every JSON function on stored data sits behind a
+/// `json_valid` check, so one bad row drops only itself.
+fn v2_part_rows(session_part: bool, filter: RowFilter) -> String {
+    let mut arms = vec![format!(
+        "SELECT u.session_id AS session_id, u.id AS message_id, 0 AS src, 0 AS pos, \
+         CASE WHEN json_valid(u.data) \
+              THEN json_object('type', 'text', 'text', json_extract(u.data, '$.text')) END AS data \
+         FROM session_message u WHERE u.type = 'user' AND json_valid(u.data){}",
+        filter.on("u")
+    )];
+    if session_part {
+        arms.push(format!(
+            "SELECT p.session_id, p.message_id, 1, p.ordinal, \
+             CASE WHEN json_valid(p.data) THEN json_set(p.data, '$.type', p.type) ELSE p.data END \
+             FROM session_part p WHERE 1 = 1{}",
+            filter.on("p")
+        ));
+    }
+    arms.push(format!(
+        "SELECT a.session_id, a.id, 2, j.key, j.value \
+         FROM session_message a, \
+              json_each(CASE WHEN json_valid(a.data) THEN a.data ELSE '{{}}' END, '$.content') j \
+         WHERE a.type = 'assistant' AND j.type = 'object'{}",
+        filter.on("a")
+    ));
+    arms.join(" UNION ALL ")
+}
+
 /// A single rendered message from an Opencode session.
 #[derive(Debug, Clone)]
 pub struct OpencodeMessage {
@@ -393,13 +618,17 @@ pub fn load_messages(db_path: &Path, session_id: &str) -> Vec<OpencodeMessage> {
     let Ok(conn) = open_db(db_path) else {
         return Vec::new();
     };
+    let Some(schema) = detect(&conn) else {
+        return Vec::new();
+    };
+    let tables = message_tables(&conn, schema, session_id);
 
-    let msg_rows = fetch_message_rows(&conn, session_id);
+    let msg_rows = fetch_message_rows(&conn, tables, session_id);
     if msg_rows.is_empty() {
         return Vec::new();
     }
 
-    let mut parts_by_msg = bucket_parts_by_message(fetch_part_rows(&conn, session_id));
+    let mut parts_by_msg = bucket_parts_by_message(fetch_part_rows(&conn, tables, session_id));
 
     let mut out = Vec::with_capacity(msg_rows.len());
     for row in msg_rows {
@@ -410,44 +639,61 @@ pub fn load_messages(db_path: &Path, session_id: &str) -> Vec<OpencodeMessage> {
     out
 }
 
-/// Fetch all message rows for a session, ordered chronologically.
-fn fetch_message_rows(conn: &Connection, session_id: &str) -> Vec<MessageRow> {
-    query_rows(
-        conn,
-        "load_messages(message)",
-        "SELECT id, session_id, data, time_created \
-         FROM message WHERE session_id = ?1 \
-         ORDER BY time_created ASC, id ASC",
-        [session_id],
-        |row| {
-            Ok((
-                row.get::<_, String>("id")?,
-                row.get::<_, String>("session_id")?,
-                row.get::<_, i64>("time_created")?,
-                row.get::<_, String>("data")?,
-            ))
-        },
-    )
+/// Fetch all message rows for a session, ordered chronologically. A 2.x row
+/// gets the 1.x envelope `{"role": <type>}`; its time is the row's.
+fn fetch_message_rows(
+    conn: &Connection,
+    tables: MessageTables,
+    session_id: &str,
+) -> Vec<MessageRow> {
+    let sql = match tables {
+        MessageTables::V1 => {
+            "SELECT id, session_id, data, time_created \
+             FROM message WHERE session_id = ?1 \
+             ORDER BY time_created ASC, id ASC"
+        }
+        MessageTables::V2 { .. } => {
+            "SELECT id, session_id, json_object('role', type) AS data, time_created \
+             FROM session_message WHERE session_id = ?1 \
+             AND type IN ('user','assistant') AND json_valid(data) \
+             ORDER BY seq"
+        }
+    };
+    query_rows(conn, "load_messages(message)", sql, [session_id], |row| {
+        Ok((
+            row.get::<_, String>("id")?,
+            row.get::<_, String>("session_id")?,
+            row.get::<_, i64>("time_created")?,
+            row.get::<_, String>("data")?,
+        ))
+    })
 }
 
 /// Fetch all `(message_id, data)` part rows for a session in one query,
 /// sorted by (message_id, time_created, id) so blocks within a message stay
-/// in creation order.
-fn fetch_part_rows(conn: &Connection, session_id: &str) -> Vec<(String, String)> {
-    query_rows(
-        conn,
-        "load_messages(part)",
-        "SELECT message_id, data \
-         FROM part WHERE session_id = ?1 \
-         ORDER BY message_id ASC, time_created ASC, id ASC",
-        [session_id],
-        |row| {
-            Ok((
-                row.get::<_, String>("message_id")?,
-                row.get::<_, String>("data")?,
-            ))
-        },
-    )
+/// in creation order. In 2.x: user text, then part rows by ordinal, then
+/// inline items, as Opencode reads them.
+fn fetch_part_rows(
+    conn: &Connection,
+    tables: MessageTables,
+    session_id: &str,
+) -> Vec<(String, String)> {
+    let sql = match tables {
+        MessageTables::V1 => "SELECT message_id, data \
+             FROM part WHERE session_id = ?1 \
+             ORDER BY message_id ASC, time_created ASC, id ASC"
+            .to_string(),
+        MessageTables::V2 { session_part } => format!(
+            "SELECT message_id, data FROM ({}) ORDER BY message_id, src, pos",
+            v2_part_rows(session_part, RowFilter::Session)
+        ),
+    };
+    query_rows(conn, "load_messages(part)", &sql, [session_id], |row| {
+        Ok((
+            row.get::<_, String>("message_id")?,
+            row.get::<_, String>("data")?,
+        ))
+    })
 }
 
 /// Parse each part's JSON payload and bucket its content blocks by
@@ -536,11 +782,7 @@ fn visible_text(json: &Value) -> Option<String> {
 }
 
 fn push_tool_blocks(json: &Value, blocks: &mut Vec<ContentBlock>) {
-    let name = json
-        .get("tool")
-        .and_then(|v| v.as_str())
-        .unwrap_or("tool")
-        .to_string();
+    let name = tool_name(json);
     let state = json.get("state");
     let input = state
         .and_then(|s| s.get("input"))
@@ -551,16 +793,45 @@ fn push_tool_blocks(json: &Value, blocks: &mut Vec<ContentBlock>) {
         .unwrap_or_default();
     blocks.push(ContentBlock::ToolUse { name, input });
 
-    if let Some(output) = state.and_then(|s| s.get("output")) {
-        let text = match output.as_str() {
-            Some(s) => s.to_string(),
-            None => serde_json::to_string(output).unwrap_or_default(),
-        };
+    if let Some(text) = state.and_then(tool_output) {
         let trimmed = text.trim();
         if !trimmed.is_empty() {
             blocks.push(ContentBlock::ToolResult(text));
         }
     }
+}
+
+/// A tool part's name: `tool` in Opencode 1.x, `name` in 2.x.
+fn tool_name(json: &Value) -> String {
+    json.get("tool")
+        .or_else(|| json.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("tool")
+        .to_string()
+}
+
+/// A tool part's output: 1.x `state.output`, else the text items of 2.x
+/// `state.content` one per line, else the 2.x `state.error.message`.
+fn tool_output(state: &Value) -> Option<String> {
+    if let Some(output) = state.get("output") {
+        return Some(tool_value_text(output));
+    }
+    let texts: Vec<&str> = state
+        .get("content")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(|t| t.as_str()) == Some("text"))
+        .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+        .collect();
+    if !texts.is_empty() {
+        return Some(texts.join("\n"));
+    }
+    state
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+        .map(str::to_string)
 }
 
 /// A record paired with its position and timestamp, in the shape expected by
@@ -666,9 +937,11 @@ where
     let conn =
         open_db(db_path).map_err(|e| format!("opencode db open failed ({db_path:?}): {e}"))?;
 
-    let plan = plan_part_search(query, mode);
+    let schema =
+        detect(&conn).ok_or_else(|| format!("opencode schema probe failed ({db_path:?})"))?;
+    let plan = plan_part_search(query, mode, schema);
     let mut stmt = conn
-        .prepare(plan.sql)
+        .prepare(&plan.sql)
         .map_err(|e| format!("opencode search prepare failed: {e}"))?;
     let rows = stmt
         .query(rusqlite::params_from_iter(plan.params.iter()))
@@ -686,30 +959,82 @@ where
 
 /// SQL text + bind params + lowercase needle for one part search.
 struct PartSearchPlan {
-    sql: &'static str,
+    sql: String,
     params: Vec<String>,
     /// Lowercased query for the Fixed-mode post-filter; `None` in Regex
     /// mode, which matches case-sensitively against the original text.
     lower_query: Option<String>,
 }
 
-fn plan_part_search(query: &str, mode: SearchMode<'_>) -> PartSearchPlan {
-    match mode {
-        SearchMode::Fixed => {
-            let lower = query.to_lowercase();
-            let params = vec![format!("%{}%", escape_like(&lower))];
-            PartSearchPlan {
-                sql: SQL_PART_SEARCH_FIXED,
-                params,
-                lower_query: Some(lower),
-            }
+fn plan_part_search(query: &str, mode: SearchMode<'_>, schema: Schema) -> PartSearchPlan {
+    let fixed = matches!(mode, SearchMode::Fixed);
+    let sql = match schema {
+        Schema::V1 if fixed => SQL_PART_SEARCH_FIXED.to_string(),
+        Schema::V1 => SQL_PART_SEARCH_REGEX.to_string(),
+        Schema::V2 {
+            session_part,
+            v1_tables,
+        } => v2_search_sql(session_part, v1_tables, fixed),
+    };
+    if fixed {
+        let lower = query.to_lowercase();
+        let params = vec![format!("%{}%", escape_like(&lower))];
+        PartSearchPlan {
+            sql,
+            params,
+            lower_query: Some(lower),
         }
-        SearchMode::Regex(_) => PartSearchPlan {
-            sql: SQL_PART_SEARCH_REGEX,
+    } else {
+        PartSearchPlan {
+            sql,
             params: Vec::new(),
             lower_query: None,
-        },
+        }
     }
+}
+
+/// The search statement for a 2.x database, rows in the 1.x column order
+/// `(session_id, message_id, part_data, message_data, message_time)`.
+///
+/// The 2.x arm reads the [`v2_part_rows`] of every session, with the message
+/// envelope `{"role": <type>}`. The 1.x arm reads the 1.x rows of the
+/// sessions without 2.x chat rows, as the 1.x search does. Rows come newest
+/// first; within one 2.x message the last part in reading order comes first,
+/// as 1.x part times give it. Fixed mode filters each arm's raw column with
+/// `LIKE ?1` before any reshaping; the caller's post-filter does the rest.
+fn v2_search_sql(session_part: bool, v1_tables: bool, fixed: bool) -> String {
+    let filter = if fixed {
+        RowFilter::Like
+    } else {
+        RowFilter::All
+    };
+    let mut arms = vec![format!(
+        "SELECT x.session_id AS session_id, x.message_id AS message_id, x.data AS part_data, \
+                json_object('role', m.type) AS message_data, m.time_created AS message_time, \
+                m.time_created AS sort_time, x.src AS src, x.pos AS pos \
+         FROM ({}) x \
+         JOIN session_message m ON m.id = x.message_id AND m.session_id = x.session_id \
+              AND m.type IN ('user','assistant') AND json_valid(m.data) \
+         JOIN session_v2 s ON s.id = x.session_id",
+        v2_part_rows(session_part, filter)
+    )];
+    if v1_tables {
+        arms.push(format!(
+            "SELECT p.session_id, p.message_id, p.data, m.data, m.time_created, \
+                    p.time_created, 0, 0 \
+             FROM part p \
+             JOIN message m ON m.id = p.message_id AND m.session_id = p.session_id \
+             JOIN session s ON s.id = p.session_id \
+             WHERE NOT {}{}",
+            has_v2_chat("p.session_id"),
+            filter.on("p")
+        ));
+    }
+    format!(
+        "SELECT session_id, message_id, part_data, message_data, message_time \
+         FROM ({}) ORDER BY sort_time DESC, src DESC, pos DESC",
+        arms.join(" UNION ALL ")
+    )
 }
 
 /// Drive the row loop of [`search_parts_streaming`]: poll the cancel token,
@@ -888,11 +1213,11 @@ fn render_tool_state(state: &Value) -> Option<String> {
     if let Some(input) = state.get("input") {
         out.push_str(&tool_value_text(input));
     }
-    if let Some(output) = state.get("output") {
+    if let Some(output) = tool_output(state) {
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(&tool_value_text(output));
+        out.push_str(&output);
     }
     (!out.is_empty()).then_some(out)
 }
@@ -929,7 +1254,119 @@ fn escape_like(input: &str) -> String {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use rusqlite::Connection;
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    /// An Opencode 2.x database: the 2.x tables ccs reads plus the 1.x tables
+    /// every 2.x database keeps. Sessions:
+    /// - `ses_NEW`: 2.x only, NULL title, assistant parts in `session_part`,
+    ///   an `idle` message.
+    /// - `ses_OLD`: copied, inline assistant content; its 1.x copy differs
+    ///   (`Stale v1`) so a test can tell which side was read.
+    /// - `ses_SKIP`: in `session_v2`, but the copy skipped its messages; they
+    ///   are only in the 1.x tables.
+    /// - `ses_UNCOPIED`: 1.x only, not copied yet.
+    /// - `ses_GLOBAL`: no directory.
+    pub(crate) fn build_v2_db_fixture() -> (TempDir, PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("opencode.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE project (
+                id TEXT PRIMARY KEY, worktree TEXT NOT NULL, vcs TEXT, name TEXT,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, directory TEXT NOT NULL,
+                title TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL,
+                seq INTEGER NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL
+            );
+            CREATE TABLE session_part (
+                message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY (message_id, ordinal)
+            );
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, slug TEXT NOT NULL DEFAULT '',
+                directory TEXT, title TEXT NOT NULL,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL
+            );
+
+            INSERT INTO project VALUES ('projAAA', '/tmp/myproj', 'git', 'myproj', 1, 2);
+
+            INSERT INTO session_v2 VALUES ('ses_NEW', 'projAAA', '/tmp/myproj', NULL, 2050, 3000);
+            INSERT INTO session_message VALUES
+                ('msg_n1', 'ses_NEW', 'user', 0, 2100,
+                 '{"text":"new question","time":{"created":2100}}'),
+                ('msg_n2', 'ses_NEW', 'assistant', 1, 2200,
+                 '{"agent":"build","content":[],"time":{"created":2200}}'),
+                ('msg_n3', 'ses_NEW', 'idle', 2, 2300,
+                 '{"outcome":"succeeded","time":{"created":2300}}');
+            INSERT INTO session_part VALUES
+                ('msg_n2', 'ses_NEW', 0, 'reasoning', 2200,
+                 '{"type":"reasoning","text":"thinking hard"}'),
+                ('msg_n2', 'ses_NEW', 1, 'text', 2200, '{"type":"text","text":"new answer"}'),
+                ('msg_n2', 'ses_NEW', 2, 'tool', 2200,
+                 '{"type":"tool","id":"call_1","name":"bash","state":{"status":"completed","input":{"cmd":"ls"},"content":[{"type":"text","text":"ran ls"}]}}');
+
+            INSERT INTO session_v2 VALUES ('ses_OLD', 'projAAA', '/tmp/myproj', 'Migrated', 1050, 2000);
+            INSERT INTO session_message VALUES
+                ('msg_o1', 'ses_OLD', 'user', 0, 1100,
+                 '{"text":"old question","time":{"created":1100}}'),
+                ('msg_o2', 'ses_OLD', 'assistant', 1, 1200,
+                 '{"content":[{"type":"text","text":"old answer"}],"time":{"created":1200}}');
+            INSERT INTO session VALUES ('ses_OLD', 'projAAA', 'o', '/tmp/myproj', 'Stale v1', 1050, 2500);
+            INSERT INTO message VALUES
+                ('msg_o1', 'ses_OLD', 1100, 1100, '{"role":"user","time":{"created":1100}}'),
+                ('msg_o2', 'ses_OLD', 1200, 1200, '{"role":"assistant","time":{"created":1200}}'),
+                ('msg_o3', 'ses_OLD', 1250, 1250, '{"role":"assistant","time":{"created":1250}}');
+            INSERT INTO part VALUES
+                ('prt_o1', 'msg_o1', 'ses_OLD', 1100, 1100, '{"type":"text","text":"old question"}'),
+                ('prt_o2', 'msg_o2', 'ses_OLD', 1200, 1200, '{"type":"text","text":"stale v1 answer"}'),
+                ('prt_o3', 'msg_o3', 'ses_OLD', 1250, 1250, '{"type":"text","text":"stale v1 extra"}');
+
+            INSERT INTO session_v2 VALUES ('ses_SKIP', 'projAAA', '/tmp/myproj', 'Skipped copy', 1250, 1500);
+            INSERT INTO session VALUES ('ses_SKIP', 'projAAA', 's', '/tmp/myproj', 'Skipped copy', 1250, 1500);
+            INSERT INTO message VALUES
+                ('msg_s1', 'ses_SKIP', 1300, 1300, '{"role":"user","time":{"created":1300}}'),
+                ('msg_s2', 'ses_SKIP', 1400, 1400, '{"role":"assistant","time":{"created":1400}}');
+            INSERT INTO part VALUES
+                ('prt_s1', 'msg_s1', 'ses_SKIP', 1300, 1300, '{"type":"text","text":"skipped question"}'),
+                ('prt_s2', 'msg_s2', 'ses_SKIP', 1400, 1400, '{"type":"text","text":"skipped answer"}');
+
+            INSERT INTO session VALUES ('ses_UNCOPIED', 'projAAA', 'u', '/tmp/myproj', 'Not copied yet', 850, 1000);
+            INSERT INTO message VALUES
+                ('msg_u1', 'ses_UNCOPIED', 900, 900, '{"role":"user","time":{"created":900}}'),
+                ('msg_u2', 'ses_UNCOPIED', 950, 950, '{"role":"assistant","time":{"created":950}}');
+            INSERT INTO part VALUES
+                ('prt_u1', 'msg_u1', 'ses_UNCOPIED', 900, 900, '{"type":"text","text":"uncopied question"}'),
+                ('prt_u2', 'msg_u2', 'ses_UNCOPIED', 950, 950, '{"type":"text","text":"uncopied answer"}');
+
+            INSERT INTO session_v2 VALUES ('ses_GLOBAL', 'projAAA', '', 'global noise', 1, 2);
+            "#,
+        )
+        .unwrap();
+        (dir, db_path)
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::build_v2_db_fixture;
     use super::*;
     use rusqlite::Connection;
     use tempfile::TempDir;
@@ -1662,5 +2099,472 @@ mod tests {
         assert_eq!(render_part_text(&no_state), None);
         let step = serde_json::json!({"type": "step-start"});
         assert_eq!(render_part_text(&step), None);
+    }
+
+    fn v2_completed_bash_part() -> Value {
+        serde_json::json!({
+            "type": "tool",
+            "name": "bash",
+            "state": {
+                "status": "completed",
+                "input": {"cmd": "ls"},
+                "content": [
+                    {"type": "text", "text": "a.txt"},
+                    {"type": "file", "uri": "media:x", "mime": "image/png"}
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn v2_completed_tool_part_render_part_text_input_and_content_text_one_per_line() {
+        assert_eq!(
+            render_part_text(&v2_completed_bash_part()).as_deref(),
+            Some("{\"cmd\":\"ls\"}\na.txt")
+        );
+    }
+
+    #[test]
+    fn v2_failed_tool_part_without_content_render_part_text_error_message_is_the_output() {
+        let part = serde_json::json!({
+            "type": "tool",
+            "name": "bash",
+            "state": {"status": "error", "input": {}, "error": {"type": "x", "message": "boom"}}
+        });
+        let text = render_part_text(&part).unwrap();
+        assert!(text.ends_with("boom"), "{text}");
+    }
+
+    #[test]
+    fn v2_streaming_tool_part_push_blocks_string_input_kept_and_no_result_block() {
+        let part = serde_json::json!({
+            "type": "tool",
+            "name": "bash",
+            "state": {"status": "streaming", "input": "{\"cm"}
+        });
+        let mut blocks = Vec::new();
+        push_blocks_from_part(&part, &mut blocks);
+        assert_eq!(
+            blocks,
+            vec![ContentBlock::ToolUse {
+                name: "bash".into(),
+                input: "{\"cm".into()
+            }]
+        );
+    }
+
+    fn write_conn(db: &Path) -> Connection {
+        Connection::open(db).unwrap()
+    }
+
+    fn detect_at(db: &Path) -> Option<Schema> {
+        detect(&open_db(db).unwrap())
+    }
+
+    fn block_texts(messages: &[OpencodeMessage]) -> Vec<String> {
+        messages
+            .iter()
+            .flat_map(|m| m.content_blocks.iter())
+            .map(|b| format!("{b:?}"))
+            .collect()
+    }
+
+    #[test]
+    fn v2_db_detect_v2_with_session_part_and_v1_tables() {
+        let (_dir, db) = build_v2_db_fixture();
+        assert_eq!(
+            detect_at(&db),
+            Some(Schema::V2 {
+                session_part: true,
+                v1_tables: true
+            })
+        );
+    }
+
+    #[test]
+    fn v2_db_without_session_part_detect_session_part_false() {
+        let (_dir, db) = build_v2_db_fixture();
+        write_conn(&db)
+            .execute_batch("DROP TABLE session_part")
+            .unwrap();
+        assert_eq!(
+            detect_at(&db),
+            Some(Schema::V2 {
+                session_part: false,
+                v1_tables: true
+            })
+        );
+    }
+
+    #[test]
+    fn v1_db_detect_v1() {
+        let (_dir, db) = build_db_fixture();
+        assert_eq!(detect_at(&db), Some(Schema::V1));
+    }
+
+    #[test]
+    fn file_that_is_not_a_database_detect_none() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("opencode.db");
+        std::fs::write(&db, "this is not a sqlite database, just some text").unwrap();
+        assert_eq!(detect_at(&db), None);
+    }
+
+    #[test]
+    fn v2_session_with_part_rows_load_messages_user_text_then_reasoning_text_and_tool_blocks() {
+        let (_dir, db) = build_v2_db_fixture();
+        let messages = load_messages(&db, "ses_NEW");
+        let ids: Vec<&str> = messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["msg_n1", "msg_n2"]);
+        assert_eq!(messages[0].role, MessageRole::User);
+        assert_eq!(messages[1].role, MessageRole::Assistant);
+        assert_eq!(
+            messages[0].content_blocks,
+            vec![ContentBlock::Text("new question".into())]
+        );
+        assert_eq!(
+            messages[1].content_blocks,
+            vec![
+                ContentBlock::Thinking("thinking hard".into()),
+                ContentBlock::Text("new answer".into()),
+                ContentBlock::ToolUse {
+                    name: "bash".into(),
+                    input: "{\"cmd\":\"ls\"}".into()
+                },
+                ContentBlock::ToolResult("ran ls".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn v2_migrated_session_with_a_stale_v1_copy_load_messages_v2_content_only() {
+        let (_dir, db) = build_v2_db_fixture();
+        let messages = load_messages(&db, "ses_OLD");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[1].content_blocks,
+            vec![ContentBlock::Text("old answer".into())]
+        );
+        assert!(
+            block_texts(&messages)
+                .iter()
+                .all(|b| !b.contains("stale v1")),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn v2_session_the_copy_skipped_load_messages_v1_messages() {
+        let (_dir, db) = build_v2_db_fixture();
+        let messages = load_messages(&db, "ses_SKIP");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0].content_blocks,
+            vec![ContentBlock::Text("skipped question".into())]
+        );
+        assert_eq!(
+            messages[1].content_blocks,
+            vec![ContentBlock::Text("skipped answer".into())]
+        );
+    }
+
+    #[test]
+    fn v1_session_not_copied_yet_load_messages_v1_messages() {
+        let (_dir, db) = build_v2_db_fixture();
+        let messages = load_messages(&db, "ses_UNCOPIED");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0].content_blocks,
+            vec![ContentBlock::Text("uncopied question".into())]
+        );
+    }
+
+    #[test]
+    fn v2_assistant_with_part_rows_and_inline_content_load_messages_parts_first_then_inline() {
+        let (_dir, db) = build_v2_db_fixture();
+        write_conn(&db)
+            .execute_batch(
+                r#"
+                INSERT INTO session_message VALUES ('msg_n4', 'ses_NEW', 'assistant', 3, 2400,
+                    '{"content":[{"type":"text","text":"i"}],"time":{"created":2400}}');
+                INSERT INTO session_part VALUES ('msg_n4', 'ses_NEW', 0, 'text', 2400,
+                    '{"type":"text","text":"p"}');
+                "#,
+            )
+            .unwrap();
+        let messages = load_messages(&db, "ses_NEW");
+        assert_eq!(messages.len(), 3);
+        assert_eq!(
+            messages[2].content_blocks,
+            vec![
+                ContentBlock::Text("p".into()),
+                ContentBlock::Text("i".into())
+            ]
+        );
+    }
+
+    fn add_bad_v2_rows(db: &Path) {
+        write_conn(db)
+            .execute_batch(
+                r#"
+                INSERT INTO session_message VALUES
+                    ('msg_bad_u', 'ses_NEW', 'user', 3, 2400, 'not json'),
+                    ('msg_bad_a', 'ses_NEW', 'assistant', 4, 2500, 'not json');
+                INSERT INTO session_part VALUES ('msg_n2', 'ses_NEW', 3, 'text', 2200, 'not json');
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn v2_rows_with_bad_json_load_messages_bad_rows_skipped_and_the_rest_kept() {
+        let (_dir, db) = build_v2_db_fixture();
+        add_bad_v2_rows(&db);
+        let messages = load_messages(&db, "ses_NEW");
+        let ids: Vec<&str> = messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["msg_n1", "msg_n2"]);
+        assert_eq!(messages[1].content_blocks.len(), 4);
+    }
+
+    #[test]
+    fn v2_db_without_session_part_load_messages_user_text_and_inline_content_kept() {
+        let (_dir, db) = build_v2_db_fixture();
+        write_conn(&db)
+            .execute_batch("DROP TABLE session_part")
+            .unwrap();
+        let new = load_messages(&db, "ses_NEW");
+        assert_eq!(
+            new[0].content_blocks,
+            vec![ContentBlock::Text("new question".into())]
+        );
+        assert_eq!(new[1].content_blocks, vec![]);
+        let old = load_messages(&db, "ses_OLD");
+        assert_eq!(
+            old[1].content_blocks,
+            vec![ContentBlock::Text("old answer".into())]
+        );
+    }
+
+    #[test]
+    fn v2_db_with_null_title_session_from_db_found_with_empty_title() {
+        let (_dir, db) = build_v2_db_fixture();
+        let session = OpencodeSession::from_db(&db, "ses_NEW").unwrap();
+        assert_eq!(session.title, "");
+        assert_eq!(session.directory.as_deref(), Some("/tmp/myproj"));
+    }
+
+    #[test]
+    fn v2_migrated_session_with_a_stale_v1_copy_session_from_db_v2_row_wins() {
+        let (_dir, db) = build_v2_db_fixture();
+        let session = OpencodeSession::from_db(&db, "ses_OLD").unwrap();
+        assert_eq!(session.title, "Migrated");
+    }
+
+    #[test]
+    fn v1_session_not_copied_yet_session_from_db_found() {
+        let (_dir, db) = build_v2_db_fixture();
+        let session = OpencodeSession::from_db(&db, "ses_UNCOPIED").unwrap();
+        assert_eq!(session.title, "Not copied yet");
+    }
+
+    #[test]
+    fn v2_db_list_sessions_for_recent_newest_first_without_global_and_without_duplicates() {
+        let (_dir, db) = build_v2_db_fixture();
+        let sessions = list_sessions_for_recent(&db, 10);
+        let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["ses_NEW", "ses_OLD", "ses_SKIP", "ses_UNCOPIED"]);
+        let counts: Vec<usize> = sessions.iter().map(|s| s.message_count).collect();
+        assert_eq!(counts, [2, 2, 2, 2]);
+        assert!(
+            sessions
+                .iter()
+                .all(|s| s.project_label.as_deref() == Some("myproj"))
+        );
+    }
+
+    #[test]
+    fn v2_db_count_messages_per_session_source() {
+        let (_dir, db) = build_v2_db_fixture();
+        for id in ["ses_NEW", "ses_OLD", "ses_SKIP", "ses_UNCOPIED"] {
+            assert_eq!(count_messages(&db, id), Some(2), "{id}");
+        }
+        let (_dir1, v1_db) = build_db_fixture();
+        assert_eq!(count_messages(&v1_db, "ses_TEST"), Some(2));
+        assert_eq!(
+            count_messages(Path::new("/definitely/missing/opencode.db"), "x"),
+            None
+        );
+    }
+
+    #[test]
+    fn v2_rows_with_bad_json_count_messages_and_recent_count_equal_to_loaded_messages() {
+        let (_dir, db) = build_v2_db_fixture();
+        add_bad_v2_rows(&db);
+        let loaded = load_messages(&db, "ses_NEW").len();
+        assert_eq!(loaded, 2);
+        assert_eq!(count_messages(&db, "ses_NEW"), Some(loaded));
+        let recent = list_sessions_for_recent(&db, 10);
+        let new = recent.iter().find(|s| s.id == "ses_NEW").unwrap();
+        assert_eq!(new.message_count, loaded);
+    }
+
+    fn session_ids(rows: &[OpencodeMatchRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.session_id.as_str()).collect()
+    }
+
+    fn regex_search(db: &Path, pattern: &str) -> Vec<OpencodeMatchRow> {
+        let re = regex::Regex::new(pattern).unwrap();
+        collect_search(db, pattern, SearchMode::Regex(&re))
+    }
+
+    #[test]
+    fn v2_db_fixed_search_for_user_text_hit_in_new_session_as_user() {
+        let (_dir, db) = build_v2_db_fixture();
+        let rows = collect_search(&db, "new question", SearchMode::Fixed);
+        assert_eq!(session_ids(&rows), ["ses_NEW"]);
+        assert_eq!(rows[0].role, MessageRole::User);
+    }
+
+    #[test]
+    fn v2_db_fixed_search_for_part_text_hit_as_assistant() {
+        let (_dir, db) = build_v2_db_fixture();
+        let rows = collect_search(&db, "NEW ANSWER", SearchMode::Fixed);
+        assert_eq!(session_ids(&rows), ["ses_NEW"]);
+        assert_eq!(rows[0].role, MessageRole::Assistant);
+    }
+
+    #[test]
+    fn v2_db_fixed_search_for_tool_content_hit() {
+        let (_dir, db) = build_v2_db_fixture();
+        let rows = collect_search(&db, "ran ls", SearchMode::Fixed);
+        assert_eq!(session_ids(&rows), ["ses_NEW"]);
+    }
+
+    #[test]
+    fn v2_db_fixed_search_for_inline_content_hit_in_migrated_session_once() {
+        let (_dir, db) = build_v2_db_fixture();
+        let rows = collect_search(&db, "old answer", SearchMode::Fixed);
+        assert_eq!(session_ids(&rows), ["ses_OLD"]);
+    }
+
+    #[test]
+    fn v2_migrated_session_with_a_stale_v1_copy_fixed_search_for_stale_text_no_hit() {
+        let (_dir, db) = build_v2_db_fixture();
+        assert!(collect_search(&db, "stale v1", SearchMode::Fixed).is_empty());
+    }
+
+    #[test]
+    fn v2_session_the_copy_skipped_fixed_search_hit_from_v1_tables() {
+        let (_dir, db) = build_v2_db_fixture();
+        let rows = collect_search(&db, "skipped answer", SearchMode::Fixed);
+        assert_eq!(session_ids(&rows), ["ses_SKIP"]);
+        assert_eq!(rows[0].role, MessageRole::Assistant);
+    }
+
+    #[test]
+    fn v1_session_not_copied_yet_fixed_search_hit() {
+        let (_dir, db) = build_v2_db_fixture();
+        let rows = collect_search(&db, "uncopied question", SearchMode::Fixed);
+        assert_eq!(session_ids(&rows), ["ses_UNCOPIED"]);
+        assert_eq!(rows[0].role, MessageRole::User);
+    }
+
+    #[test]
+    fn v2_db_regex_search_hits_newest_first() {
+        let (_dir, db) = build_v2_db_fixture();
+        let rows = regex_search(&db, "question");
+        assert_eq!(
+            session_ids(&rows),
+            ["ses_NEW", "ses_SKIP", "ses_OLD", "ses_UNCOPIED"]
+        );
+    }
+
+    #[test]
+    fn v2_db_regex_search_for_part_text_and_inline_content_both_found() {
+        let (_dir, db) = build_v2_db_fixture();
+        let rows = regex_search(&db, "(new|old) answer");
+        assert_eq!(session_ids(&rows), ["ses_NEW", "ses_OLD"]);
+    }
+
+    #[test]
+    fn v2_message_with_several_matching_parts_fixed_search_text_of_the_last_part() {
+        let (_dir, db) = build_v2_db_fixture();
+        let rows = collect_search(&db, "an", SearchMode::Fixed);
+        let new = rows.iter().find(|r| r.session_id == "ses_NEW").unwrap();
+        assert!(new.text.ends_with("ran ls"), "{}", new.text);
+    }
+
+    #[test]
+    fn v2_db_search_text_of_idle_message_no_hit() {
+        let (_dir, db) = build_v2_db_fixture();
+        write_conn(&db)
+            .execute(
+                "UPDATE session_message SET data = ?1 WHERE id = 'msg_n3'",
+                [r#"{"text":"idle words","outcome":"succeeded"}"#],
+            )
+            .unwrap();
+        assert!(collect_search(&db, "idle words", SearchMode::Fixed).is_empty());
+        assert!(regex_search(&db, "idle words").is_empty());
+    }
+
+    #[test]
+    fn v2_rows_with_bad_json_fixed_and_regex_search_other_rows_still_found() {
+        let (_dir, db) = build_v2_db_fixture();
+        add_bad_v2_rows(&db);
+        let fixed = collect_search(&db, "new answer", SearchMode::Fixed);
+        assert_eq!(session_ids(&fixed), ["ses_NEW"]);
+        let regex = regex_search(&db, "new answer");
+        assert_eq!(session_ids(&regex), ["ses_NEW"]);
+    }
+
+    #[test]
+    fn v2_db_without_session_part_fixed_search_user_text_and_inline_content_found() {
+        let (_dir, db) = build_v2_db_fixture();
+        write_conn(&db)
+            .execute_batch("DROP TABLE session_part")
+            .unwrap();
+        let new = collect_search(&db, "new question", SearchMode::Fixed);
+        assert_eq!(session_ids(&new), ["ses_NEW"]);
+        let old = collect_search(&db, "old answer", SearchMode::Fixed);
+        assert_eq!(session_ids(&old), ["ses_OLD"]);
+    }
+
+    #[test]
+    fn v2_db_search_with_break_after_first_hit_one_callback() {
+        let (_dir, db) = build_v2_db_fixture();
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0;
+        search_parts_streaming(&db, "question", SearchMode::Fixed, &cancel, |_row| {
+            calls += 1;
+            ControlFlow::Break(())
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn v2_db_search_with_cancel_set_cancelled_error() {
+        let (_dir, db) = build_v2_db_fixture();
+        let cancel = AtomicBool::new(true);
+        let err = search_parts_streaming(&db, "question", SearchMode::Fixed, &cancel, |_row| {
+            ControlFlow::Continue(())
+        });
+        assert_eq!(err.err().as_deref(), Some("cancelled"));
+    }
+
+    #[test]
+    fn v2_completed_tool_part_push_blocks_tool_use_named_from_name_and_result_from_content() {
+        let mut blocks = Vec::new();
+        push_blocks_from_part(&v2_completed_bash_part(), &mut blocks);
+        assert_eq!(
+            blocks,
+            vec![
+                ContentBlock::ToolUse {
+                    name: "bash".into(),
+                    input: "{\"cmd\":\"ls\"}".into()
+                },
+                ContentBlock::ToolResult("a.txt".into())
+            ]
+        );
     }
 }
