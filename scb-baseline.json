@@ -1,0 +1,33 @@
+{
+  "analyzer": "scb-check==0.2.0",
+  "scope": "src",
+  "head": "1705cf7b5673c31eade2a05863af76535c6828c1",
+  "report": {
+    "verbosity": 0.0797366753502781,
+    "erosion": 0.0,
+    "cog_erosion": 0.15692414829950457,
+    "files_scanned": 40,
+    "total_loc": 28406,
+    "verbosity_flagged_loc": 2265,
+    "clone_loc": 2265,
+    "ast_grep_flagged_loc": 0,
+    "structural_rule_loc": 0,
+    "structural_rule_findings": 0,
+    "total_functions": 2313,
+    "high_cc_functions": 0,
+    "high_cog_functions": 19,
+    "total_mass": 13520.408979980077,
+    "high_cc_mass": 0,
+    "total_cog_mass": 8699.147789247843,
+    "high_cog_mass": 1365.1063577592358,
+    "syntax_tree_count": 40,
+    "syntax_node_count": 394056,
+    "syntax_by_language": {
+      "rust": {
+        "tree_count": 40,
+        "node_count": 394056
+      }
+    }
+  },
+  "waivers": {}
+}
