@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.20.0 - 2026-12-13
+
+### New Features
+- `ccs search --per-session N` keeps the newest N matches per session before applying the overall limit.
+- `ccs search --text-only` searches conversation text and skips tool calls, tool output and thinking.
+- `ccs search` and `ccs show` now report `content_kind` so you can distinguish chat messages from tool output.
+
+### Fixed
+- Sessions created in Opencode 2.x now appear in search, list and show, including while Opencode is migrating older sessions.
+
+### Changed
+- Ctrl+G and the `ccs` skill now sample more conversations, retry weak matches and check the original exchange before attributing a decision.
+- The search summary counts sessions with the same ID on different hosts separately.
+
 ## v0.19.0 - 2026-12-06
 
 ### New Features
