@@ -1,3 +1,4 @@
+use crate::session::record::ContentKind;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -6,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub struct Message {
     pub session_id: String,
     pub role: String,
+    #[serde(skip)]
+    pub content_kind: ContentKind,
     pub content: String,
     #[serde(default)]
     pub text_content: String,
@@ -67,6 +70,7 @@ impl Message {
         Some(Message {
             session_id,
             role,
+            content_kind: ContentKind::of(&content_blocks),
             content,
             text_content,
             timestamp,

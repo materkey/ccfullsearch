@@ -79,6 +79,26 @@ pub struct SearchParams {
     pub limit: Option<usize>,
 }
 
+/// An opt-in method keeps the v1 search request intact. Older servers
+/// reject the method instead of silently searching tool output as text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FilteredSearchParams {
+    pub search: SearchParams,
+    pub filters: SearchFilters,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SearchFilters {
+    pub text_only: bool,
+    pub per_session: Option<std::num::NonZeroUsize>,
+}
+
+impl SearchFilters {
+    pub fn session_limit(self) -> usize {
+        self.per_session.map_or(usize::MAX, |n| n.get())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecentParams {
     pub limit: usize,
@@ -184,6 +204,8 @@ impl WireMatch {
         let message = Message {
             session_id: self.session_id,
             role: self.role,
+            // Protocol v1 sends snippets without block provenance.
+            content_kind: Default::default(),
             content: self.content,
             text_content: self.text_content,
             timestamp: self.timestamp,

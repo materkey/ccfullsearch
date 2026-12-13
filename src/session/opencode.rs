@@ -58,7 +58,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::session::record::{ContentBlock, MessageRole, SessionRecord};
+use crate::session::record::{ContentBlock, ContentKind, MessageRole, SessionRecord};
 
 const DB_FILENAME: &str = "opencode.db";
 
@@ -896,6 +896,7 @@ pub struct OpencodeMatchRow {
     pub role: MessageRole,
     pub timestamp: DateTime<Utc>,
     pub text: String,
+    pub content_kind: ContentKind,
     pub session_file: PathBuf,
 }
 
@@ -925,6 +926,20 @@ pub fn search_parts_streaming<F>(
     query: &str,
     mode: SearchMode<'_>,
     cancel: &AtomicBool,
+    on_match: F,
+) -> Result<(), String>
+where
+    F: FnMut(OpencodeMatchRow) -> ControlFlow<()>,
+{
+    search_parts_filtered(db_path, query, mode, false, cancel, on_match)
+}
+
+pub(crate) fn search_parts_filtered<F>(
+    db_path: &Path,
+    query: &str,
+    mode: SearchMode<'_>,
+    text_only: bool,
+    cancel: &AtomicBool,
     mut on_match: F,
 ) -> Result<(), String>
 where
@@ -951,6 +966,7 @@ where
         rows,
         mode,
         plan.lower_query.as_deref(),
+        text_only,
         cancel,
         db_path,
         &mut on_match,
@@ -1043,6 +1059,7 @@ fn stream_match_rows<F>(
     mut rows: rusqlite::Rows<'_>,
     mode: SearchMode<'_>,
     lower_query: Option<&str>,
+    text_only: bool,
     cancel: &AtomicBool,
     db_path: &Path,
     on_match: &mut F,
@@ -1064,7 +1081,8 @@ where
         poll_cancel(row_count, cancel)?;
 
         let raw = read_part_row(row)?;
-        let Some(hit) = filter_match_row(raw, mode, lower_query, &mut seen, db_path) else {
+        let Some(hit) = filter_match_row(raw, mode, lower_query, text_only, &mut seen, db_path)
+        else {
             continue;
         };
 
@@ -1115,11 +1133,17 @@ fn filter_match_row(
     raw: RawPartRow,
     mode: SearchMode<'_>,
     lower_query: Option<&str>,
+    text_only: bool,
     seen: &mut std::collections::HashSet<String>,
     db_path: &Path,
 ) -> Option<OpencodeMatchRow> {
     let part_json = serde_json::from_str::<Value>(&raw.part_data).ok()?;
-    let text = render_part_text(&part_json)?;
+    // Filter before deduplication: a later tool part can match the same
+    // query as an earlier text part of this message.
+    let (kind, text) = render_search_part(&part_json)?;
+    if text_only && kind != ContentKind::Text {
+        return None;
+    }
     if !part_text_matches(&text, mode, lower_query) {
         return None;
     }
@@ -1131,7 +1155,7 @@ fn filter_match_row(
         return None;
     }
 
-    build_match_row(raw, text, db_path)
+    build_match_row(raw, text, kind, db_path)
 }
 
 fn part_text_matches(text: &str, mode: SearchMode<'_>, lower_query: Option<&str>) -> bool {
@@ -1143,7 +1167,12 @@ fn part_text_matches(text: &str, mode: SearchMode<'_>, lower_query: Option<&str>
 
 /// Parse the message envelope and assemble the final match row. Returns
 /// `None` when the envelope is malformed or the role is not user/assistant.
-fn build_match_row(raw: RawPartRow, text: String, db_path: &Path) -> Option<OpencodeMatchRow> {
+fn build_match_row(
+    raw: RawPartRow,
+    text: String,
+    content_kind: ContentKind,
+    db_path: &Path,
+) -> Option<OpencodeMatchRow> {
     let msg_json = serde_json::from_str::<Value>(&raw.message_data).ok()?;
     let role = parse_message_role(&msg_json)?;
     let timestamp = message_created_at(&msg_json, raw.message_time);
@@ -1154,6 +1183,7 @@ fn build_match_row(raw: RawPartRow, text: String, db_path: &Path) -> Option<Open
         role,
         timestamp,
         text,
+        content_kind,
         session_file,
     })
 }
@@ -1195,15 +1225,21 @@ const SQL_PART_SEARCH_REGEX: &str = r#"
 /// Returns `None` for structural parts (`step-start`, `step-finish`,
 /// `snapshot`, `patch`) so they're skipped as match candidates.
 pub fn render_part_text(json: &Value) -> Option<String> {
-    let part_type = json.get("type").and_then(|v| v.as_str())?;
-    match part_type {
-        "text" | "reasoning" => json
-            .get("text")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-        "tool" => render_tool_state(json.get("state")?),
-        _ => None,
-    }
+    render_search_part(json).map(|(_, text)| text)
+}
+
+fn render_search_part(json: &Value) -> Option<(ContentKind, String)> {
+    let kind = match json.get("type")?.as_str()? {
+        "text" => ContentKind::Text,
+        "reasoning" => ContentKind::Thinking,
+        "tool" => {
+            return render_tool_state(json.get("state")?).map(|text| (ContentKind::Tool, text));
+        }
+        _ => return None,
+    };
+    json.get("text")
+        .and_then(Value::as_str)
+        .map(|text| (kind, text.to_string()))
 }
 
 /// A tool part's `input` and `output`, one per line; `None` when both are
@@ -2431,6 +2467,22 @@ mod tests {
         let rows = collect_search(&db, "NEW ANSWER", SearchMode::Fixed);
         assert_eq!(session_ids(&rows), ["ses_NEW"]);
         assert_eq!(rows[0].role, MessageRole::Assistant);
+    }
+
+    #[test]
+    fn v2_tool_and_text_both_match_when_text_only_then_text_survives_deduplication() {
+        let (_dir, db) = build_v2_db_fixture();
+        let re = regex::Regex::new("new answer|ran ls|thinking hard").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut hits = Vec::new();
+        search_parts_filtered(&db, "", SearchMode::Regex(&re), true, &cancel, |row| {
+            hits.push(row);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, "new answer");
+        assert_eq!(hits[0].content_kind, ContentKind::Text);
     }
 
     #[test]

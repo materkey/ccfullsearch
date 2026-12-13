@@ -1,11 +1,12 @@
 use crate::remote::client::{Reply, Request};
 use crate::remote::oneshot::{HostOutcome, query_hosts};
-use crate::remote::wire::{RecentParams, SearchParams};
+use crate::remote::wire::{FilteredSearchParams, RecentParams, SearchFilters, SearchParams};
 use crate::remote::{Host, HostSelection};
 use crate::search::{
     Message, SessionGroup, extract_context, extract_context_around_span, extract_project_from_path,
-    group_by_session, search_multiple_paths,
+    group_by_session,
 };
+use crate::session::record::ContentKind;
 use crate::session::{SessionProvider, SessionSource, collect_session_jsonl_files};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -31,6 +32,7 @@ struct CliSearchResult {
     message_uuid: Option<String>,
     timestamp: String,
     role: String,
+    content_kind: ContentKind,
     content: String,
 }
 
@@ -88,23 +90,47 @@ pub fn cli_search(
     full_content: bool,
     selection: &HostSelection,
 ) {
-    let remote = spawn_remote_query(
+    cli_search_with_filters(
+        query,
+        search_paths,
+        use_regex,
+        limit,
+        full_content,
         selection,
-        Request::Search(SearchParams {
-            query: query.to_string(),
-            regex: use_regex,
-            project: None,
-            full_content,
-            limit: Some(limit),
-        }),
-        CLI_SEARCH_WAIT,
+        SearchFilters::default(),
     );
+}
+
+pub fn cli_search_with_filters(
+    query: &str,
+    search_paths: &[String],
+    use_regex: bool,
+    limit: usize,
+    full_content: bool,
+    selection: &HostSelection,
+    filters: SearchFilters,
+) {
+    let search = SearchParams {
+        query: query.to_string(),
+        regex: use_regex,
+        project: None,
+        full_content,
+        limit: Some(limit),
+    };
+    let request = remote_search_request(search, filters);
+    let remote = spawn_remote_query(selection, request, CLI_SEARCH_WAIT);
 
     // CLI search is one-shot and runs to completion; no cancellation is needed,
     // but the lower-level API requires a token, so we pass a permanently-false one.
     let cancel = Arc::new(AtomicBool::new(false));
     let (local_matches, local_truncated) = if selection.local {
-        match search_multiple_paths(query, search_paths, use_regex, &cancel) {
+        match crate::search::ripgrep::search_filtered(
+            query,
+            search_paths,
+            use_regex,
+            filters.text_only,
+            &cancel,
+        ) {
             Ok(r) => (r.matches, r.truncated),
             Err(e) => {
                 eprintln!("Search error: {}", e);
@@ -141,15 +167,16 @@ pub fn cli_search(
 
     // A host sends at most a few matches per session and says how many it
     // found; count those so `total_matches` and `truncated` stay honest.
-    let total_matches: usize = groups
-        .iter()
-        .map(|g| match g.matches_total {
-            Some(total) => total,
-            None => g.matches.iter().filter(|m| m.message.is_some()).count(),
-        })
-        .sum();
+    let total_matches: usize = groups.iter().map(SessionGroup::total_matches).sum();
 
-    let printed = print_group_matches(&groups, query, full_content, limit, snippet_regex.as_ref());
+    let printed = print_group_matches(
+        &groups,
+        query,
+        full_content,
+        limit,
+        snippet_regex.as_ref(),
+        filters,
+    );
 
     // The summary is always the last line, even with zero matches, so machine
     // consumers can tell "nothing found" from "search did not run".
@@ -162,6 +189,16 @@ pub fn cli_search(
         hosts: host_summaries(selection, &outcomes, &printed.per_host),
     };
     print_json_line(&summary);
+}
+
+fn remote_search_request(search: SearchParams, filters: SearchFilters) -> Request {
+    // Plain snippets can be capped locally even on older hosts. Text filtering
+    // must precede remote caps, and full rows must count against the right quota.
+    if filters.text_only || (search.full_content && filters.per_session.is_some()) {
+        Request::FilteredSearch(FilteredSearchParams { search, filters })
+    } else {
+        Request::Search(search)
+    }
 }
 
 type RemoteQuery = Option<std::thread::JoinHandle<Vec<(String, HostOutcome)>>>;
@@ -266,7 +303,7 @@ pub(crate) fn render_match_content_with(
 /// What `print_group_matches` printed.
 struct Printed {
     shown: usize,
-    sessions: std::collections::HashSet<String>,
+    sessions: std::collections::HashSet<(String, String)>,
     /// Rows printed per host label.
     per_host: std::collections::HashMap<String, usize>,
 }
@@ -278,6 +315,7 @@ fn print_group_matches(
     full_content: bool,
     limit: usize,
     snippet_regex: Option<&regex::Regex>,
+    filters: SearchFilters,
 ) -> Printed {
     let mut printed = Printed {
         shown: 0,
@@ -296,36 +334,38 @@ fn print_group_matches(
         let is_opencode = crate::session::opencode::parse_session_path(&group.file_path).is_some();
         let host = group.host.label().to_string();
 
-        for m in &group.matches {
+        for m in group.matches.iter().take(filters.session_limit()) {
             if printed.shown >= limit {
                 break 'groups;
             }
 
-            if let Some(ref msg) = m.message {
-                let result = CliSearchResult {
-                    record_type: "match",
-                    host: host.clone(),
-                    session_id: msg.session_id.clone(),
-                    project: project.clone(),
-                    provider: provider.display_name().to_string(),
-                    source: source.display_name().to_string(),
-                    file_path: msg.file_path.as_deref().unwrap_or(&m.file_path).to_string(),
-                    line_number: if is_opencode {
-                        None
-                    } else {
-                        Some(msg.line_number)
-                    },
-                    message_uuid: msg.uuid.clone(),
-                    timestamp: msg.timestamp.to_rfc3339(),
-                    role: msg.role.clone(),
-                    content: render_match_content(&msg.content, query, full_content, snippet_regex),
-                };
+            let Some(msg) = &m.message else { continue };
+            let result = CliSearchResult {
+                record_type: "match",
+                host: host.clone(),
+                session_id: msg.session_id.clone(),
+                project: project.clone(),
+                provider: provider.display_name().to_string(),
+                source: source.display_name().to_string(),
+                file_path: msg.file_path.as_deref().unwrap_or(&m.file_path).to_string(),
+                line_number: (!is_opencode).then_some(msg.line_number),
+                message_uuid: msg.uuid.clone(),
+                timestamp: msg.timestamp.to_rfc3339(),
+                role: msg.role.clone(),
+                content_kind: if filters.text_only {
+                    ContentKind::Text
+                } else {
+                    msg.content_kind
+                },
+                content: render_match_content(&msg.content, query, full_content, snippet_regex),
+            };
 
-                if print_json_line(&result) {
-                    printed.shown += 1;
-                    printed.sessions.insert(msg.session_id.clone());
-                    *printed.per_host.entry(host.clone()).or_default() += 1;
-                }
+            if print_json_line(&result) {
+                printed.shown += 1;
+                printed
+                    .sessions
+                    .insert((host.clone(), msg.session_id.clone()));
+                *printed.per_host.entry(host.clone()).or_default() += 1;
             }
         }
     }
@@ -357,6 +397,7 @@ struct ShowMessageRow {
     message_uuid: Option<String>,
     parent_uuid: Option<String>,
     role: String,
+    content_kind: ContentKind,
     timestamp: String,
     content: String,
     #[serde(skip_serializing_if = "is_false")]
@@ -626,6 +667,7 @@ fn jsonl_row(msg: &Message, file_path: &str, is_target: bool, max_chars: usize) 
         message_uuid: msg.uuid.clone(),
         parent_uuid: msg.parent_uuid.clone(),
         role: msg.role.clone(),
+        content_kind: msg.content_kind,
         timestamp: msg.timestamp.to_rfc3339(),
         content,
         is_target,
@@ -862,6 +904,7 @@ fn opencode_row(
         message_uuid: Some(msg.id.clone()),
         parent_uuid: msg.parent_id.clone(),
         role: role.to_string(),
+        content_kind: ContentKind::of(&msg.content_blocks),
         timestamp: msg.created_at.to_rfc3339(),
         content,
         is_target,

@@ -102,6 +102,7 @@ The rest is in the [TUI guide](https://github.com/materkey/ccfullsearch/blob/mai
 
 ```bash
 ccs search "docker build" --limit 10            # JSONL matches
+ccs search "docker build" --per-session 1 --text-only  # one conversation hit per session
 ccs search "OOM|OutOfMemory" --regex --limit 20
 ccs show /path/to/session.jsonl --line 381      # messages around a match
 ccs list --limit 20                             # recent sessions as JSONL

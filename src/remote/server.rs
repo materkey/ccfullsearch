@@ -3,8 +3,8 @@
 //! carries everything the client would otherwise read from disk.
 
 use super::wire::{
-    RecentParams, SearchParams, ShowParams, TreeParams, WireGroup, WireMatch, WireRecent,
-    WireSearch, WireShow, WireTree,
+    RecentParams, SearchFilters, SearchParams, ShowParams, TreeParams, WireGroup, WireMatch,
+    WireRecent, WireSearch, WireShow, WireTree,
 };
 use crate::cli::{
     build_snippet_regex, locate_jsonl_message, locate_opencode_message, render_match_content_with,
@@ -13,7 +13,7 @@ use crate::project_match::remote_project_matches;
 use crate::recent::{collect_recent_sessions, detect_session_automation};
 use crate::search::{
     CANCELLED_ERR, Message, SessionGroup, count_session_messages, extract_project_from_path,
-    group_by_session, search_multiple_paths,
+    group_by_session,
 };
 use crate::session::record::{ContentMode, SessionRecord};
 use crate::session::{SessionProvider, opencode, read_session_cwd};
@@ -40,7 +40,23 @@ pub fn search(
     home: &str,
     cancel: &Arc<AtomicBool>,
 ) -> Result<WireSearch, String> {
-    let result = search_multiple_paths(&params.query, search_paths, params.regex, cancel)?;
+    search_filtered(params, SearchFilters::default(), search_paths, home, cancel)
+}
+
+pub(crate) fn search_filtered(
+    params: &SearchParams,
+    filters: SearchFilters,
+    search_paths: &[String],
+    home: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<WireSearch, String> {
+    let result = crate::search::ripgrep::search_filtered(
+        &params.query,
+        search_paths,
+        params.regex,
+        filters.text_only,
+        cancel,
+    )?;
     let snippet_regex = build_snippet_regex(&params.query, params.regex, false);
     let snippets = Snippets {
         query: &params.query,
@@ -54,11 +70,12 @@ pub fn search(
         .filter(|g| in_project(&g.file_path, params.project.as_deref(), home))
         .collect();
     let truncated = result.truncated || in_scope.len() > MAX_SESSIONS;
-    let kept: Vec<(SessionGroup, usize)> = with_full_quota(in_scope, params);
+    let cap = filters.session_limit().min(MAX_MATCHES_PER_SESSION);
+    let kept: Vec<(SessionGroup, usize)> = with_full_quota(in_scope, params, cap);
     let groups: Vec<WireGroup> = kept
         .into_par_iter()
         .map(|(group, full)| {
-            (!cancel.load(Ordering::Relaxed)).then(|| finish_group(group, &snippets, full))
+            (!cancel.load(Ordering::Relaxed)).then(|| finish_group(group, &snippets, full, cap))
         })
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| CANCELLED_ERR.to_string())?;
@@ -71,7 +88,11 @@ pub fn search(
 /// The newest `MAX_SESSIONS` groups, each with how many of its first
 /// matches go out untrimmed: with `full_content`, the first `limit`
 /// matches newest-first, as `ccs search --full-content` does locally.
-fn with_full_quota(groups: Vec<SessionGroup>, params: &SearchParams) -> Vec<(SessionGroup, usize)> {
+fn with_full_quota(
+    groups: Vec<SessionGroup>,
+    params: &SearchParams,
+    cap: usize,
+) -> Vec<(SessionGroup, usize)> {
     let mut left = if params.full_content {
         params.limit.unwrap_or(usize::MAX)
     } else {
@@ -81,7 +102,7 @@ fn with_full_quota(groups: Vec<SessionGroup>, params: &SearchParams) -> Vec<(Ses
         .into_iter()
         .take(MAX_SESSIONS)
         .map(|g| {
-            let sent = g.matches.len().min(MAX_MATCHES_PER_SESSION);
+            let sent = g.matches.len().min(cap);
             let full = left.min(sent);
             left -= full;
             (g, full)
@@ -113,7 +134,7 @@ fn in_project(file_path: &str, project: Option<&str>, home: &str) -> bool {
     })
 }
 
-fn finish_group(group: SessionGroup, snippets: &Snippets, full: usize) -> WireGroup {
+fn finish_group(group: SessionGroup, snippets: &Snippets, full: usize, cap: usize) -> WireGroup {
     let file_path = group.file_path;
     let (message_count, message_count_compacted) = count_session_messages(&file_path);
     let chain = crate::resume::build_chain_from_tip(&file_path);
@@ -125,7 +146,7 @@ fn finish_group(group: SessionGroup, snippets: &Snippets, full: usize) -> WireGr
     let matches_total = messages.len();
     let matches = messages
         .into_iter()
-        .take(MAX_MATCHES_PER_SESSION)
+        .take(cap)
         .enumerate()
         .map(|(i, msg)| wire_match(msg, snippets, i < full, chain.as_ref()))
         .collect();

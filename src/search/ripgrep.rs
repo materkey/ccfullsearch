@@ -1,5 +1,6 @@
 use super::Message;
 use crate::session::opencode::{self, OpencodeSession};
+use crate::session::record::ContentKind;
 use crate::session::resolve_parent_session_with;
 use crate::session::{self, SessionProvider, SessionSource};
 use regex::RegexBuilder;
@@ -184,7 +185,17 @@ pub fn search_multiple_paths(
     use_regex: bool,
     cancel: &Arc<AtomicBool>,
 ) -> Result<SearchResult, String> {
-    search_multiple_paths_inner(query, search_paths, use_regex, cancel, &[])
+    search_filtered(query, search_paths, use_regex, false, cancel)
+}
+
+pub(crate) fn search_filtered(
+    query: &str,
+    search_paths: &[String],
+    use_regex: bool,
+    text_only: bool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<SearchResult, String> {
+    search_multiple_paths_inner(query, search_paths, use_regex, text_only, cancel, &[])
 }
 
 /// Test-only variant that lets a test inject extra `rg` flags
@@ -198,13 +209,14 @@ fn search_multiple_paths_with_extra_args(
     cancel: &Arc<AtomicBool>,
     extra_args: &[String],
 ) -> Result<SearchResult, String> {
-    search_multiple_paths_inner(query, search_paths, use_regex, cancel, extra_args)
+    search_multiple_paths_inner(query, search_paths, use_regex, false, cancel, extra_args)
 }
 
 fn search_multiple_paths_inner(
     query: &str,
     search_paths: &[String],
     use_regex: bool,
+    text_only: bool,
     cancel: &Arc<AtomicBool>,
     extra_args: &[String],
 ) -> Result<SearchResult, String> {
@@ -235,6 +247,7 @@ fn search_multiple_paths_inner(
             search_path,
             use_regex,
             regex_matcher.as_ref(),
+            text_only,
             cancel,
             extra_args,
         )?;
@@ -255,6 +268,7 @@ fn search_existing_path(
     search_path: &str,
     use_regex: bool,
     regex_matcher: Option<&regex::Regex>,
+    text_only: bool,
     cancel: &Arc<AtomicBool>,
     extra_args: &[String],
 ) -> Result<(Vec<RipgrepMatch>, bool), String> {
@@ -262,13 +276,14 @@ fn search_existing_path(
     // separate scanner that streams matches from the SQLite database
     // via a single JOIN query (no per-hit metadata lookups).
     if is_opencode_storage_path(search_path) {
-        return search_opencode_storage(query, search_path, regex_matcher, cancel);
+        return search_opencode_storage(query, search_path, regex_matcher, text_only, cancel);
     }
     search_single_path(
         query,
         search_path,
         use_regex,
         regex_matcher,
+        text_only,
         cancel,
         extra_args,
     )
@@ -312,6 +327,7 @@ fn search_single_path(
     search_path: &str,
     use_regex: bool,
     regex_matcher: Option<&regex::Regex>,
+    text_only: bool,
     cancel: &Arc<AtomicBool>,
     extra_args: &[String],
 ) -> Result<(Vec<RipgrepMatch>, bool), String> {
@@ -334,7 +350,7 @@ fn search_single_path(
     let done = Arc::new((Mutex::new(false), Condvar::new()));
     let watchdog_handle = spawn_watchdog(cancel.clone(), done.clone(), child.clone());
 
-    let mut processor = MatchProcessor::new(query, regex_matcher);
+    let mut processor = MatchProcessor::new(query, regex_matcher, text_only);
 
     for line in reader.lines().map_while(Result::ok) {
         if cancel.load(Ordering::Relaxed) {
@@ -583,6 +599,7 @@ fn check_ripgrep_status(
 struct MatchProcessor<'a> {
     query_lower: String,
     regex_matcher: Option<&'a regex::Regex>,
+    text_only: bool,
     results: Vec<RipgrepMatch>,
     truncated: bool,
     file_match_counts: HashMap<String, usize>,
@@ -593,10 +610,11 @@ struct MatchProcessor<'a> {
 }
 
 impl<'a> MatchProcessor<'a> {
-    fn new(query: &str, regex_matcher: Option<&'a regex::Regex>) -> Self {
+    fn new(query: &str, regex_matcher: Option<&'a regex::Regex>, text_only: bool) -> Self {
         Self {
             query_lower: query.to_lowercase(),
             regex_matcher,
+            text_only,
             results: Vec::new(),
             truncated: false,
             file_match_counts: HashMap::new(),
@@ -617,12 +635,23 @@ impl<'a> MatchProcessor<'a> {
         }
         // Post-filter: only keep matches where the MESSAGE CONTENT actually contains the query
         // This filters out false positives where query matched file path or metadata
-        if let Some(ref msg) = m.message
-            && self.content_matches(&msg.content)
+        if let Some(ref mut msg) = m.message
+            && self.matches_message(msg)
         {
             self.point_at_current_rollout(&mut m);
             self.results.push(m);
         }
+    }
+
+    fn matches_message(&self, msg: &mut Message) -> bool {
+        if self.text_only {
+            if msg.text_content.is_empty() {
+                return false;
+            }
+            msg.content.clone_from(&msg.text_content);
+            msg.content_kind = ContentKind::Text;
+        }
+        self.content_matches(&msg.content)
     }
 
     /// A hit in a Codex rollout belongs to its thread's current rollout (a
@@ -738,6 +767,7 @@ fn search_opencode_storage(
     query: &str,
     storage_path: &str,
     regex_matcher: Option<&regex::Regex>,
+    text_only: bool,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(Vec<RipgrepMatch>, bool), String> {
     let db = PathBuf::from(storage_path);
@@ -768,7 +798,7 @@ fn search_opencode_storage(
     // the tolerant pattern used by `recent::list_sessions_for_recent` and
     // `cli::collect_opencode_list_entries`. Cancellation is the one error we
     // must keep propagating so the search machinery can short-circuit.
-    let outcome = opencode::search_parts_streaming(&db, query, mode, cancel, |row| {
+    let outcome = opencode::search_parts_filtered(&db, query, mode, text_only, cancel, |row| {
         let count = per_session.entry(row.session_id.clone()).or_insert(0);
         if *count >= OPENCODE_PER_SESSION_CAP {
             truncated = true;
@@ -787,6 +817,7 @@ fn search_opencode_storage(
             message: Some(Message {
                 session_id: row.session_id,
                 role: role_str,
+                content_kind: row.content_kind,
                 content: row.text.clone(),
                 text_content: row.text,
                 timestamp: row.timestamp,
@@ -2187,6 +2218,7 @@ mod tests {
             temp_dir.path().to_str().unwrap(),
             false,
             None,
+            false,
             &cancel,
             &[],
         )
@@ -2253,7 +2285,7 @@ mod tests {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let (results, truncated) =
-            search_opencode_storage("findme", db_path.to_str().unwrap(), None, &cancel)
+            search_opencode_storage("findme", db_path.to_str().unwrap(), None, false, &cancel)
                 .expect("opencode search should succeed");
 
         assert_eq!(
@@ -2333,7 +2365,7 @@ mod tests {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let (results, truncated) =
-            search_opencode_storage("findme", db_path.to_str().unwrap(), None, &cancel)
+            search_opencode_storage("findme", db_path.to_str().unwrap(), None, false, &cancel)
                 .expect("opencode search should succeed");
 
         let quiet_hits = results
@@ -2395,7 +2427,7 @@ mod tests {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let (results, truncated) =
-            search_opencode_storage("findme", db_path.to_str().unwrap(), None, &cancel)
+            search_opencode_storage("findme", db_path.to_str().unwrap(), None, false, &cancel)
                 .expect("opencode search should succeed");
 
         assert_eq!(results.len(), 1);
@@ -2415,7 +2447,7 @@ mod tests {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let (results, truncated) =
-            search_opencode_storage("findme", db_path.to_str().unwrap(), None, &cancel)
+            search_opencode_storage("findme", db_path.to_str().unwrap(), None, false, &cancel)
                 .expect("corrupt opencode db must not propagate as a search error");
         assert!(
             results.is_empty(),
@@ -2485,8 +2517,9 @@ mod tests {
         .unwrap();
 
         let cancel = Arc::new(AtomicBool::new(true));
-        let err = search_opencode_storage("findme", db_path.to_str().unwrap(), None, &cancel)
-            .expect_err("pre-cancelled search must return Err");
+        let err =
+            search_opencode_storage("findme", db_path.to_str().unwrap(), None, false, &cancel)
+                .expect_err("pre-cancelled search must return Err");
         assert_eq!(err, "cancelled");
     }
 
@@ -2502,6 +2535,7 @@ mod tests {
             temp_dir.path().to_str().unwrap(),
             false,
             None,
+            false,
             &cancel,
             &[],
         )

@@ -543,3 +543,125 @@ fn search_resolves_claude_agent_hits_to_parent_session_but_emits_hit_path() {
     assert_eq!(rows[0]["line_number"], 1);
     assert_eq!(rows[0]["message_uuid"], "agent-a1");
 }
+
+fn search_rows(
+    root: &std::path::Path,
+    args: &[&str],
+) -> (Vec<serde_json::Value>, serde_json::Value) {
+    let output = Command::cargo_bin("ccs")
+        .unwrap()
+        .arg("search")
+        .args(args)
+        .env("CCFS_SEARCH_PATH", root)
+        .env("CCS_HOSTS", "")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (rows, summary) = split_rows(std::str::from_utf8(&output.stdout).unwrap());
+    (rows, summary.unwrap())
+}
+
+#[test]
+fn busy_session_when_capped_then_older_session_fits_before_global_limit() {
+    let dir = setup_search_dir("linear_session.jsonl");
+    fs::write(dir.path().join("older.jsonl"),
+        r#"{"type":"user","message":{"role":"user","content":"sort this"},"sessionId":"older","timestamp":"2025-01-01T00:00:00Z"}"#).unwrap();
+    let (rows, summary) = search_rows(dir.path(), &["sort", "--per-session", "1", "--limit", "2"]);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["message_uuid"], "u4");
+    assert_eq!(rows[1]["session_id"], "older");
+    assert_eq!(summary["sessions"], 2);
+    assert_eq!(summary["total_matches"], 5);
+    assert_eq!(summary["truncated"], true);
+
+    let (rows, summary) = search_rows(dir.path(), &["sort", "--per-session", "2"]);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1]["message_uuid"], "u3");
+    assert_eq!(summary["truncated"], true);
+}
+
+#[test]
+fn zero_per_session_when_parsed_then_rejected() {
+    Command::cargo_bin("ccs")
+        .unwrap()
+        .args(["search", "test", "--per-session", "0"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--per-session"));
+}
+
+#[test]
+fn mixed_message_when_searching_text_then_excludes_tool_content_before_capping() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("mixed.jsonl");
+    fs::write(&path, r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"needle in chat"},{"type":"tool_result","content":"needle from disk"}]},"sessionId":"s","timestamp":"2026-01-01T00:00:00Z"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"needle from disk"}]},"sessionId":"s","timestamp":"2026-01-01T00:01:00Z"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"needle in notes"}]},"sessionId":"s","timestamp":"2026-01-01T00:02:00Z"}"#).unwrap();
+
+    let (all, _) = search_rows(dir.path(), &["needle"]);
+    assert_eq!(all[0]["content_kind"], "thinking");
+    assert_eq!(all[1]["role"], "user");
+    assert_eq!(all[1]["content_kind"], "tool");
+    assert_eq!(all[2]["content_kind"], "mixed");
+    let (text, summary) = search_rows(
+        dir.path(),
+        &[
+            "NEEDL[E]",
+            "--regex",
+            "--text-only",
+            "--full-content",
+            "--per-session",
+            "1",
+        ],
+    );
+    assert_eq!(text[0]["content"], "needle in chat");
+    assert_eq!(text[0]["content_kind"], "text");
+    assert_eq!(text[0]["line_number"], 1);
+    assert_eq!(summary["total_matches"], 1);
+    assert_eq!(summary["truncated"], false);
+    assert!(
+        search_rows(dir.path(), &["disk", "--text-only"])
+            .0
+            .is_empty()
+    );
+    assert_eq!(
+        search_rows(dir.path(), &[".*", "--regex", "--text-only"])
+            .0
+            .len(),
+        1
+    );
+
+    let out = Command::cargo_bin("ccs")
+        .unwrap()
+        .arg("show")
+        .arg(&path)
+        .args(["--line", "2"])
+        .env("CCS_HOSTS", "")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let messages: Vec<serde_json::Value> = std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(messages[0]["content_kind"], "mixed");
+    assert_eq!(messages[1]["content_kind"], "tool");
+    assert_eq!(messages[1]["is_target"], true);
+}
+
+#[test]
+fn codex_function_output_when_text_only_then_only_dialogue_remains() {
+    let dir = setup_codex_search_dir();
+    let root = dir.path().join(".codex/sessions");
+    let (all, _) = search_rows(&root, &["needle"]);
+    assert_eq!(all[0]["content_kind"], "tool");
+    let (text, summary) = search_rows(&root, &["NEEDLE", "--text-only"]);
+    assert_eq!(text.len(), 2);
+    assert_eq!(summary["total_matches"], 2);
+    assert!(text.iter().all(|row| row["content_kind"] == "text"));
+}

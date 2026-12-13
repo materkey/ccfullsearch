@@ -43,6 +43,12 @@ enum Commands {
         /// Maximum number of results
         #[arg(long, default_value = "100")]
         limit: usize,
+        /// Keep at most N newest matches per session on each host before applying --limit
+        #[arg(long, value_name = "N")]
+        per_session: Option<std::num::NonZeroUsize>,
+        /// Search and display only conversation text, excluding tools and thinking
+        #[arg(long)]
+        text_only: bool,
         /// Output full message content instead of a snippet around the match
         #[arg(long)]
         full_content: bool,
@@ -446,17 +452,23 @@ fn run_subcommand(cmd: Commands) -> io::Result<()> {
             query,
             regex,
             limit,
+            per_session,
+            text_only,
             full_content,
             host,
         } => {
             let selection = select_hosts_or_exit(&host);
-            ccs::cli::cli_search(
+            ccs::cli::cli_search_with_filters(
                 &query,
                 &ccs::get_search_paths(),
                 regex,
                 limit,
                 full_content,
                 &selection,
+                ccs::remote::wire::SearchFilters {
+                    per_session,
+                    text_only,
+                },
             );
             Ok(())
         }

@@ -40,6 +40,9 @@ fn dispatch(
 ) -> Result<serde_json::Value, String> {
     match method {
         "search" => run_method(params, |p| server::search(p, search_paths, home, cancel)),
+        "search_filtered" => run_method(params, |p: &super::wire::FilteredSearchParams| {
+            server::search_filtered(&p.search, p.filters, search_paths, home, cancel)
+        }),
         "recent" => run_method(params, |p| Ok(server::recent(p, search_paths, home))),
         "show" => run_method(params, server::show),
         "tree" => run_method(params, server::tree),

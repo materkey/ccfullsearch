@@ -4,10 +4,16 @@
 
 ```bash
 ccs search "docker build" --limit 10
+ccs search "docker build" --per-session 1 --limit 10
+ccs search "keep the cache" --text-only
 ccs search "OOM|OutOfMemory" --regex --limit 20
 ```
 
 `ccs search` writes JSONL, one `{"type":"match",...}` object per matching message. `--limit` defaults to 100.
+
+Use `--per-session N` to keep the newest N matches per session on each host before the global limit. N must be positive. One hit per session helps discover conversations. Omit the cap to find older statements in a conversation.
+
+Use `--text-only` to search conversation text and exclude tool calls, tool output and thinking. This applies before grouping and to the returned content, even with `--full-content`. Omit it to find commands and logs. Older hosts may report `unknown method: search_filtered` for this flag or for `--per-session` combined with `--full-content`. Retry those hosts without the new flags.
 
 Fields:
 
@@ -22,6 +28,7 @@ Fields:
 - `message_uuid`: message UUID when the transcript has one; for Opencode this is the SQLite message id.
 - `timestamp`: message timestamp in RFC 3339 format.
 - `role`: message role.
+- `content_kind` describes the returned content. Values are `text`, `tool`, `thinking`, `mixed` and `unknown`. Unfiltered remote snippets lack block metadata. Check the original message with `show` before attributing a statement, since even a `user` row can contain tool output.
 - `content`: snippet around the match (about 200 characters of context on each side). Pass `--full-content` to output the entire message text instead.
 
 The last line is always a summary record, even with zero matches, so consumers can tell whether the result set is complete:
@@ -31,8 +38,8 @@ The last line is always a summary record, even with zero matches, so consumers c
 ```
 
 - `shown`: number of result lines emitted.
-- `total_matches`: matches found before applying `--limit`.
-- `sessions`: distinct sessions among the shown results.
+- `total_matches` counts matches after text filtering and before `--per-session` and `--limit`.
+- `sessions` counts distinct pairs of host and session ID among the shown results.
 - `truncated`: `true` when results are incomplete (the limit cut them off or a per-file match cap was hit).
 - `hosts`: how each host answered: `name`, `status` (`ok`, `down`, `incompatible`, `timeout` or `error`), `shown`, and `error` with the reason when there is one.
 
@@ -43,6 +50,8 @@ ccs search "connection pool timeout" --regex --limit 10
 ```
 
 ## `ccs show`
+
+The `content_kind` field describes the whole message, including any tool blocks. On older remote hosts it may be absent.
 
 `ccs show` prints the messages around a search hit — the drill-down step after `ccs search`. Pass `file_path` plus `--line` (the `line_number` of a match) or `--uuid` (its `message_uuid`; the only valid anchor for Opencode):
 

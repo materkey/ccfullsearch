@@ -17,6 +17,33 @@ pub enum ContentBlock {
     Thinking(String),
 }
 
+/// Provenance of the rendered content. In Claude transcripts a tool result
+/// can have the user role, and a message can contain several kinds of blocks.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentKind {
+    Text,
+    Tool,
+    Thinking,
+    Mixed,
+    #[default]
+    Unknown,
+}
+
+impl ContentKind {
+    pub fn of(blocks: &[ContentBlock]) -> Self {
+        blocks
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text(_) => Self::Text,
+                ContentBlock::ToolUse { .. } | ContentBlock::ToolResult(_) => Self::Tool,
+                ContentBlock::Thinking(_) => Self::Thinking,
+            })
+            .reduce(|a, b| if a == b { a } else { Self::Mixed })
+            .unwrap_or_default()
+    }
+}
+
 /// Controls how content blocks are rendered to a string.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContentMode {

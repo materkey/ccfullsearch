@@ -201,3 +201,69 @@ fn show_when_host_and_line_then_forwards_line_and_context_without_tail() {
         ]
     );
 }
+
+#[test]
+fn same_session_on_two_hosts_when_capped_then_both_get_a_slot() {
+    let dir = tempfile::TempDir::new().unwrap();
+    config(&dir, env!("CARGO_BIN_EXE_ccs"));
+    for extra in [vec![], vec!["--text-only"], vec!["--full-content"]] {
+        let mut args = vec!["search", "sort a list", "--per-session", "1"];
+        args.extend(&extra);
+        let lines = json_lines(&ccs(&dir, &args));
+        let (summary, rows) = lines.split_last().unwrap();
+        assert_eq!(rows.len(), 2, "{lines:?}");
+        assert_eq!(summary["sessions"], 2);
+        assert_eq!(summary["total_matches"], 4);
+        assert_eq!(summary["truncated"], true);
+        for host in ["local", "fake"] {
+            assert_eq!(host_status(summary, host)["shown"], 1);
+        }
+        if extra.contains(&"--text-only") {
+            assert!(rows.iter().all(|r| r["content_kind"] == "text"));
+        }
+    }
+}
+
+#[test]
+fn remote_tool_hits_when_text_only_then_filtered_before_the_host_cap() {
+    let dir = tempfile::TempDir::new().unwrap();
+    config(&dir, env!("CARGO_BIN_EXE_ccs"));
+    let mut data = String::new();
+    for i in 0..25 {
+        let block = if i == 0 {
+            serde_json::json!({"type":"text", "text":"needle in conversation"})
+        } else {
+            serde_json::json!({"type":"tool_result", "content":"needle in output"})
+        };
+        data.push_str(
+            &serde_json::json!({
+                "type":"user","message":{"role":"user","content":[block]},"sessionId":"s",
+                "timestamp":format!("2026-01-01T00:00:{i:02}Z")
+            })
+            .to_string(),
+        );
+        data.push('\n');
+    }
+    std::fs::write(dir.path().join("session.jsonl"), data).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ccs"))
+        .args([
+            "search",
+            "needle",
+            "--host",
+            "fake",
+            "--text-only",
+            "--per-session",
+            "1",
+        ])
+        .env("CCFS_SEARCH_PATH", dir.path())
+        .env("CCS_HOSTS", "fake")
+        .env("CCS_SSH", FAKE_SSH)
+        .env("XDG_CONFIG_HOME", dir.path())
+        .output()
+        .unwrap();
+    let lines = json_lines(&out);
+    assert_eq!(lines[0]["content"], "needle in conversation");
+    assert_eq!(lines[1]["total_matches"], 1);
+    assert_eq!(lines[1]["truncated"], false);
+    assert_eq!(host_status(&lines[1], "fake")["status"], "ok");
+}

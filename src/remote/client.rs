@@ -5,8 +5,8 @@
 use super::config::HostConfig;
 use super::ssh::{SshMode, ssh_command};
 use super::wire::{
-    PROTOCOL_VERSION, RecentParams, SearchParams, ShowParams, TreeParams, WireCancel, WireHello,
-    WireRecent, WireRequest, WireResponse, WireSearch, WireShow, WireTree,
+    FilteredSearchParams, PROTOCOL_VERSION, RecentParams, SearchParams, ShowParams, TreeParams,
+    WireCancel, WireHello, WireRecent, WireRequest, WireResponse, WireSearch, WireShow, WireTree,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -55,6 +55,7 @@ impl Default for ClientTimeouts {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
     Search(SearchParams),
+    FilteredSearch(FilteredSearchParams),
     Recent(RecentParams),
     Show(ShowParams),
     Tree(TreeParams),
@@ -430,6 +431,11 @@ fn encode(req: Request) -> (Kind, &'static str, serde_json::Value) {
     let to_value = |v: serde_json::Result<serde_json::Value>| v.unwrap_or_default();
     match req {
         Request::Search(p) => (Kind::Search, "search", to_value(serde_json::to_value(p))),
+        Request::FilteredSearch(p) => (
+            Kind::Search,
+            "search_filtered",
+            to_value(serde_json::to_value(p)),
+        ),
         Request::Recent(p) => (Kind::Recent, "recent", to_value(serde_json::to_value(p))),
         Request::Show(p) => (Kind::Show, "show", to_value(serde_json::to_value(p))),
         Request::Tree(p) => (Kind::Tree, "tree", to_value(serde_json::to_value(p))),
